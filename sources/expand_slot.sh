@@ -56,9 +56,7 @@ used_fallback=0
 if ! env "${fetch_env[@]}" "$guard_dir/content.js" "$src_url" \
      > "$slot_dir/page.md" 2> "$slot_dir/fetch.err"; then
   used_fallback=1
-  title=$(sed -n 's/^[[:space:]]*-[[:space:]]*\*\*Title:\*\*[[:space:]]*//p' \
-    "$slot_dir/slot.md" | head -n 1)
-  query="${title:-$src_url}"
+  query="$src_url"
   if ! env "${fetch_env[@]}" "$guard_dir/search.js" "$query" -n 5 \
        > "$slot_dir/page.md" 2>> "$slot_dir/fetch.err"; then
     echo "DROPPED slot=$slot_id reason=fetch-failed" >> "$slot_dir/err.log"
@@ -90,8 +88,9 @@ model="${EXPAND_MODEL:-${PI_MODEL:-kimi-k2.6:cloud}}"
 think_args=()
 [[ -n "${EXPAND_THINKING:-}" ]] && think_args=(--thinking "$EXPAND_THINKING")
 
+expand_prompt=$(cat prompts/compose_expand.md; printf '\nGrounding mode: %s\n' "$(cat "$slot_dir/grounding")")
 pi_command=(
-  env -u BRAVE_API_KEY pi -p "$(cat prompts/compose_expand.md)"
+  env -u BRAVE_API_KEY pi -p "$expand_prompt"
   --provider "$provider" --model "$model"
 )
 if (( ${#think_args[@]} )); then
@@ -108,7 +107,9 @@ if ! uv run sources/log_capability.py expand --slot "$slot_id" -- "${pi_command[
   exit 0
 fi
 
-"${pi_command[@]}" \
-  > "$slot_dir/body.md" \
-  2>> "$slot_dir/err.log" \
-  || echo "DROPPED slot=$slot_id reason=pi-exit-nonzero" >> "$slot_dir/err.log"
+if python3 sources/run_bounded.py "${PI_PULSE_EXPAND_TIMEOUT:-240}" "${pi_command[@]}" \
+    > "$slot_dir/response.md" 2>> "$slot_dir/err.log"; then
+  mv "$slot_dir/response.md" "$slot_dir/body.md"
+else
+  echo "DROPPED slot=$slot_id reason=pi-exit-nonzero code=$?" >> "$slot_dir/err.log"
+fi

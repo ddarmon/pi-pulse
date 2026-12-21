@@ -17,17 +17,12 @@ Emits a newline-separated manifest on stdout:
 
 where NN is the zero-padded slot id, tag is the card category
 (`tracked`, `adjacent`, `bridge`, or `follow-up of STEM`), and source-url
-is the URL parsed from the already-verified plan slot. Carrying the URL in
+is the URL resolved from the filtered sheet by signal ID. Carrying the URL in
 the manifest keeps the expand shell from re-parsing model-authored markdown.
 The pipeline iterates this manifest to launch per-slot pi sessions.
 
-When --signals is given, each slot's `Source URL:` is verified against
-the signal sheet (normalized comparison via append_seen.normalize).
-The plan prompt requires URLs to be copied verbatim from signals.md;
-this turns that requirement into a structural invariant. A slot whose
-URL is missing or not in the sheet is excluded from the manifest and
-reported on stderr as `DROPPED slot=NN tag=<tag> reason=...` so
-pulse.sh can aggregate it into dropped.md.
+Each slot selects one signal. Resolve its source in code, reject any
+conflicting copied URL or title, and log rejected slots on stderr.
 """
 
 from __future__ import annotations
@@ -36,9 +31,11 @@ import argparse
 import os
 import re
 import sys
+from collections import Counter
 from pathlib import Path
 
 from append_seen import normalize
+from filter_signals import block_url, split_sheet
 from privacy import find_private_markers, redact_text
 from url_policy import UrlPolicyError, validate_public_url
 
@@ -46,26 +43,51 @@ CARD_RE = re.compile(r"^## Card (\d+) \((.+)\)\s*$")
 PLAN_DATE_RE = re.compile(r"^# Plan (\d{4}-\d{2}-\d{2})\s*$")
 THEME_RE = re.compile(r"^\*\*Today's theme:\*\*\s*(.+)$")
 RUN_ID_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})(?:-(\d{2})(\d{2}))?$")
-SOURCE_URL_RE = re.compile(r"^\s*-\s*\*\*Source URL:\*\*\s*(\S+)\s*$")
-SIGNAL_URL_RE = re.compile(r"^\s*-\s*url:\s*(\S+)\s*$")
+FIELD_RE = re.compile(r"^\s*-\s*\*\*(Signal|Source URL|Topic|Title):\*\*\s*(.*?)\s*$")
+TITLE_RE = re.compile(r"^\s*-\s*title:\s*(.+?)\s*$")
+TAG_RE = re.compile(r"tracked|adjacent|bridge|follow-up of [0-9]{4}-[0-9]{2}-[0-9]{2}(?:-[0-9]{4})?")
 
 
-def signal_urls(signals_path: Path) -> set[str]:
-    """Normalized URLs present in the scout signal sheet."""
-    urls: set[str] = set()
-    for line in signals_path.read_text(errors="replace").splitlines():
-        m = SIGNAL_URL_RE.match(line)
-        if m:
-            urls.add(normalize(m.group(1)))
-    return urls
+def signal_index(path: Path) -> dict[str, tuple[str, str]]:
+    _, blocks = split_sheet(path.read_text(errors="replace"))
+    counts = Counter(key for key, _ in blocks)
+    index = {}
+    for key, lines in blocks:
+        url = block_url(lines)
+        titles = [m[1] for line in lines if (m := TITLE_RE.match(line))]
+        if counts[key] == 1 and re.fullmatch(r"S[0-9]+", key) and url and len(titles) <= 1:
+            index[key] = (url, titles[0] if titles else "")
+    return index
 
 
-def slot_source_url(body: list[str]) -> str | None:
+def resolve_slot(body: list[str], signals: dict[str, tuple[str, str]]) -> str:
+    """Insert canonical source fields. Older plans sometimes paraphrase the topic."""
+    fields = {}
     for line in body:
-        m = SOURCE_URL_RE.match(line)
-        if m:
-            return m.group(1)
-    return None
+        match = FIELD_RE.match(line)
+        if match:
+            key, value = match.groups()
+            if key in fields or not value:
+                raise ValueError(f"duplicate or empty {key}")
+            fields[key] = value
+    signal = fields.get("Signal", "")
+    if signal not in signals:
+        raise ValueError("missing, unknown or ambiguous Signal")
+    url, title = signals[signal]
+    if fields.get("Source URL", url) != url:
+        raise ValueError("Signal and Source URL mismatch")
+    if "Title" in fields and fields["Title"] != title:
+        raise ValueError("Signal and Title mismatch")
+    topic = fields.get("Topic")
+    if topic and topic != title:
+        if "Source URL" not in fields or any(topic == other for _, other in signals.values()):
+            raise ValueError("Signal and Topic mismatch")
+    if "Source URL" not in fields:
+        body.insert(1, f"- **Source URL:** {url}")
+    if title:
+        label = "Source title" if topic else "Topic"
+        body.insert(1, f"- **{label}:** {title}")
+    return url
 
 
 def pulse_label(plan_date: str) -> str:
@@ -91,10 +113,8 @@ def main() -> int:
     ap.add_argument(
         "--signals",
         type=Path,
-        default=None,
-        help="Signal sheet to verify each slot's Source URL against "
-        "(.tmp/signals.md). Slots whose URL is not in the sheet are "
-        "dropped from the manifest.",
+        required=True,
+        help="Filtered signal sheet (.tmp/signals.md)",
     )
     args = ap.parse_args()
 
@@ -135,7 +155,7 @@ def main() -> int:
         if m:
             if current_id is not None and current_tag is not None:
                 slots.append((current_id, current_tag, current_body))
-            current_id = m.group(1).zfill(2)
+            current_id = (m.group(1).lstrip("0") or "0").zfill(2)
             current_tag = m.group(2).strip()
             current_body = [line]
         elif current_id is not None:
@@ -148,22 +168,20 @@ def main() -> int:
         print("ERROR: no `## Card N (tag)` blocks found in plan", file=sys.stderr)
         return 1
 
-    allowed: set[str] | None = None
-    if args.signals is not None:
-        allowed = signal_urls(args.signals)
-
+    signals = signal_index(args.signals)
+    slot_counts = Counter(key for key, _, _ in slots)
+    chosen: set[str] = set()
     written = 0
     for slot_id, tag, body in slots:
-        # Bind the URL before the optional verification branch so the
-        # manifest shape is stable even when split_plan is used manually
-        # without --signals.
-        url = slot_source_url(body) or ""
-        if not url:
-            print(
-                f"DROPPED slot={slot_id} tag={tag} "
-                "reason=no Source URL line in plan slot",
-                file=sys.stderr,
-            )
+        if not TAG_RE.fullmatch(tag):
+            print(f"DROPPED slot={slot_id} reason=invalid tag", file=sys.stderr)
+            continue
+        try:
+            if slot_counts[slot_id] > 1 or not re.fullmatch(r"[0-9]{2}", slot_id) or slot_id == "00":
+                raise ValueError("duplicate or invalid slot")
+            url = resolve_slot(body, signals)
+        except ValueError as exc:
+            print(f"DROPPED slot={slot_id} tag={tag} reason={exc}", file=sys.stderr)
             continue
         try:
             validate_public_url(url)
@@ -182,14 +200,10 @@ def main() -> int:
                 file=sys.stderr,
             )
             continue
-        if allowed is not None:
-            if normalize(url) not in allowed:
-                print(
-                    f"DROPPED slot={slot_id} tag={tag} "
-                    f"reason=plan Source URL not in signal sheet ({url})",
-                    file=sys.stderr,
-                )
-                continue
+        if normalize(url) in chosen:
+            print(f"DROPPED slot={slot_id} tag={tag} reason=duplicate source", file=sys.stderr)
+            continue
+        chosen.add(normalize(url))
         slot_dir = args.out_dir / slot_id
         slot_dir.mkdir(parents=True, exist_ok=True)
         trimmed = "\n".join(body).rstrip() + "\n"

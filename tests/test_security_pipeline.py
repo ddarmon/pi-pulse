@@ -23,6 +23,21 @@ import url_policy  # noqa: E402
 
 
 class PrivacyScrubTests(unittest.TestCase):
+    def test_local_private_terms_are_optional_literal_and_case_insensitive(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            memo = root / "memo.md"
+            memo.write_text("Synthetic.Term Data and SyntheticXTerm")
+            cmd = [sys.executable, str(REPO / "sources/scrub_memo.py"), str(memo)]
+            plain = subprocess.run(cmd, cwd=root, text=True, capture_output=True, check=True)
+            self.assertEqual(plain.stdout.strip(), memo.read_text())
+            (root / "memory").mkdir()
+            (root / "memory/private_terms.txt").write_text("synthetic.term\n\n SYNTHETIC.TERM data  \n")
+            result = subprocess.run(cmd, cwd=root, text=True, capture_output=True, check=True)
+            self.assertEqual(result.stdout.strip(), "[redacted-term] and SyntheticXTerm")
+            self.assertNotIn("synthetic.term", result.stderr.lower())
+
+
     def test_redacts_email_home_path_and_key_shapes(self) -> None:
         source = (
             "Contact david@example.com about /Users/david/private/project.\n"
@@ -118,13 +133,37 @@ class SplitPlanManifestTests(unittest.TestCase):
             check=False,
         )
 
+    def test_bind_by_id_and_reject_conflicting_source(self) -> None:
+        sheet = """## Signal S5
+- url: https://arxiv.org/abs/2001.00002
+- title: Example study A
+## Signal S6
+- url: https://arxiv.org/abs/2001.00001
+- title: Example study B
+"""
+        plan = "# Plan 2026-01-01\n## Card 3 (tracked)\n- **Signal:** S6\n"
+        result = self.run_split(plan, sheet)
+        self.assertEqual(result.stdout, "03\ttracked\thttps://arxiv.org/abs/2001.00001\n")
+        slot = (self.last_out_dir / "03" / "slot.md").read_text()
+        self.assertIn("- **Topic:** Example study B", slot)
+        self.assertIn("- **Source URL:** https://arxiv.org/abs/2001.00001", slot)
+        for field in ("- **Source URL:** https://arxiv.org/abs/2001.00002",
+                      "- **Topic:** Example study A",
+                      "- **Signal:** S5", "- **Title:** Different"):
+            with self.subTest(field=field):
+                self.assertIn("DROPPED slot=03", self.run_split(plan + field, sheet).stderr)
+        self.assertEqual(self.run_split(plan, sheet + sheet).stdout, "")
+        self.assertEqual(self.run_split(plan + plan, sheet).stdout, "")
+        self.assertEqual(self.run_split(plan + plan.replace("Card 3", "Card 4"), sheet).stdout,
+                         result.stdout)
+
     def test_manifest_has_slot_tag_and_verified_url(self) -> None:
         plan = """# Plan 2026-08-08
 
 **Today's theme:** Safe handoffs
 
 ## Card 1 (tracked)
-- **Title:** Example
+- **Signal:** S1
 - **Source URL:** https://example.com/paper
 """
         signals = """# Signals 2026-08-08
@@ -142,7 +181,7 @@ class SplitPlanManifestTests(unittest.TestCase):
 **Today's theme:** Safe handoffs
 
 ## Card 1 (tracked)
-- **Title:** Local target
+- **Signal:** S1
 - **Source URL:** http://127.0.0.1:8765/
 """
         signals = """# Signals 2026-08-08
@@ -155,7 +194,7 @@ class SplitPlanManifestTests(unittest.TestCase):
         self.assertEqual(result.stdout, "")
         self.assertIn("invalid Source URL", result.stderr)
 
-    def test_missing_url_is_dropped_even_without_relying_on_signal_check(self) -> None:
+    def test_missing_signal_is_dropped(self) -> None:
         plan = """# Plan 2026-08-08
 
 **Today's theme:** Safe handoffs
@@ -166,7 +205,7 @@ class SplitPlanManifestTests(unittest.TestCase):
         result = self.run_split(plan, "# Signals 2026-08-08\n")
         self.assertEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "")
-        self.assertIn("no Source URL", result.stderr)
+        self.assertIn("missing, unknown or ambiguous Signal", result.stderr)
 
     def test_slot_is_scrubbed_before_expand_receives_it(self) -> None:
         plan = """# Plan 2026-08-08
@@ -174,7 +213,7 @@ class SplitPlanManifestTests(unittest.TestCase):
 **Today's theme:** Safe handoffs
 
 ## Card 1 (tracked)
-- **Title:** Example
+- **Signal:** S1
 - **Source URL:** https://example.com/paper
 - **Rationale:** Contact david@example.com from /Users/david/private.
 """
@@ -206,6 +245,7 @@ class SignalFilterTests(unittest.TestCase):
                 str(root / "seen.jsonl"),
                 "--unfetchable",
                 str(unfetchable),
+                "--as-of", "2026-08-26",
             ],
             cwd=REPO,
             capture_output=True,
@@ -228,14 +268,51 @@ class SignalFilterTests(unittest.TestCase):
                 root,
                 sheet,
                 [
-                    {"url": "https://doi.org/10.3390/math14152702", "host": "www.mdpi.com"},
-                    {"url": "https://www.mdpi.com/2227-9091/13/8/155", "host": "www.mdpi.com"},
+                    {"date": "2026-08-24", "reason": "primary-fetch-failed: HTTP 403",
+                     "url": "https://doi.org/10.3390/math14152702", "host": "www.mdpi.com"},
+                    {"date": "2026-08-25", "reason": "primary-fetch-failed: HTTP 403",
+                     "url": "https://www.mdpi.com/2227-9091/13/8/155", "host": "www.mdpi.com"},
                 ],
             )
             self.assertEqual(result.returncode, 0)
             self.assertIn("reason=unfetchable-host", result.stderr)
             self.assertNotIn("mdpi.com/2227-7390/14/16/9001", result.stdout)
             self.assertIn("https://arxiv.org/abs/2508.01234", result.stdout)
+
+    def test_only_recent_distinct_denials_in_different_runs_block_a_host(self) -> None:
+        sheet = "## Signal S1\n- url: https://arxiv.org/abs/2001.00002\n"
+        failure = {"url": "https://arxiv.org/abs/2001.00001", "date": "2026-08-25",
+                   "reason": "primary-fetch-failed: HTTP 403"}
+        other = dict(failure, url="https://arxiv.org/abs/2001.00002", date="2026-08-24")
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for extra in (dict(other, reason="source topic mismatch"),
+                          dict(other, date="2026-08-12"),
+                          dict(other, reason="primary-fetch-failed: HTTP 503")):
+                self.assertEqual(self.run_filter(root, sheet, [failure, extra]).stdout, sheet)
+            for extra in (dict(other, date="2026-08-25"),
+                          dict(other, reason="writer guesses HTTP 403"),
+                          dict(other, failed_url=failure["url"])):
+                fresh = sheet.replace("2001.00002", "2608.01234")
+                self.assertEqual(self.run_filter(root, fresh, [failure, extra]).stdout, fresh)
+
+    def test_github_stubs_only_exclude_their_own_urls(self) -> None:
+        sheet = "## Signal S1\n- url: https://github.com/org/repo/issues/1\n"
+        fresh = "## Signal S2\n- url: https://github.com/org/other/issues/3\n"
+        rows = [{"date": "2026-08-25", "reason": "JavaScript stub",
+                 "url": f"https://github.com/org/repo/issues/{i}"} for i in (1, 2)]
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.assertEqual(self.run_filter(root, sheet + fresh, rows).stdout, fresh)
+            ledger = root / "unfetchable.jsonl"
+            before = ledger.read_bytes()
+            result = subprocess.run(
+                [sys.executable, str(REPO / "sources/filter_signals.py"), "--recent-unavailable",
+                 "--as-of", "2026-08-26", "--unfetchable", str(ledger)],
+                capture_output=True, text=True, check=True)
+            self.assertIn(rows[0]["url"], result.stdout)
+            self.assertNotIn("Host:", result.stdout)
+            self.assertEqual(before, ledger.read_bytes())
 
     def test_single_failure_does_not_ban_a_host(self) -> None:
         sheet = "# Signals 2026-08-26\n\n## Signal S1\n- url: https://www.mdpi.com/2227-7390/14/16/9001\n"
@@ -244,7 +321,8 @@ class SignalFilterTests(unittest.TestCase):
             result = self.run_filter(
                 root,
                 sheet,
-                [{"url": "https://www.mdpi.com/2227-9091/13/8/155", "host": "www.mdpi.com"}],
+                [{"date": "2026-08-25", "reason": "primary-fetch-failed: HTTP 403",
+                     "url": "https://www.mdpi.com/2227-9091/13/8/155", "host": "www.mdpi.com"}],
             )
             self.assertEqual(result.returncode, 0)
             self.assertIn("https://www.mdpi.com/2227-7390/14/16/9001", result.stdout)
@@ -259,8 +337,10 @@ class SignalFilterTests(unittest.TestCase):
                 root,
                 sheet,
                 [
-                    {"url": "https://doi.org/10.1000/one"},
-                    {"url": "https://doi.org/10.1000/two"},
+                    {"date": "2026-08-24", "reason": "primary-fetch-failed: HTTP 403",
+                     "url": "https://doi.org/10.1000/one"},
+                    {"date": "2026-08-25", "reason": "primary-fetch-failed: HTTP 403",
+                     "url": "https://doi.org/10.1000/two"},
                 ],
             )
             self.assertEqual(result.returncode, 0)
@@ -461,6 +541,24 @@ class UnfetchableLedgerTests(unittest.TestCase):
             # The alias was committed; the publisher behind it is what refused.
             self.assertEqual(rows[0]["host"], "www.mdpi.com")
             self.assertIn("primary-fetch-failed", rows[0]["reason"])
+            self.assertEqual(rows[0]["category"], "access-denied")
+            ledger = root / "ledger.jsonl"
+            ledger.write_text(json.dumps(rows[0]) + "\n")
+            self.assertEqual(self.run_append(expand, egress), [])
+            ledger.write_text(json.dumps(dict(rows[0], run_id="2026-07-01-0509")) + "\n")
+            self.assertEqual(self.run_append(expand, egress), rows)
+
+    def test_model_errors_cannot_establish_access_denial(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            expand = self.build_run(root, [
+                ("01", "https://example.com/one", "fetch", "DROPPED slot=01 reason=source topic mismatch"),
+                ("02", "https://example.com/two", "fetch", "DROPPED slot=02 reason=primary-fetch-failed: HTTP 403"),
+                ("03", "https://example.com/three", "fetch", "DROPPED slot=03 reason=invalid-card"),
+                ("04", "https://example.com/four", "fetch", "DROPPED slot=04 reason=JavaScript stub"),
+            ])
+            rows = self.run_append(expand, None)
+            self.assertEqual([row["category"] for row in rows], ["planning", "transport", "extraction"])
 
     def test_source_grounded_cards_are_not_ledgered(self) -> None:
         with tempfile.TemporaryDirectory() as temp:
@@ -824,6 +922,33 @@ class AuditTests(unittest.TestCase):
         (stage_dir / "session.jsonl").write_text(
             "".join(json.dumps(entry) + "\n" for entry in entries)
         )
+
+    def test_exact_github_url_mapping(self) -> None:
+        for path, endpoint in [
+            ("/issues/6325", "/issues/6325"),
+            ("/pull/7", "/pulls/7"),
+            ("/releases/tag/v1.2", "/releases/tags/v1.2"),
+            ("", "/readme"),
+            ("/blob/main/docs/README.md", "/contents/docs/README.md?ref=main"),
+        ]:
+            reader = "https://github.com/org/repo" + path
+            target = "https://api.github.com/repos/org/repo" + endpoint
+            item = {
+                "stage": "expand", "event": "attempt", "kind": "fetch", "slot": "01",
+                "reader_url": reader, "requested_url": target, "url": target,
+                "host": "api.github.com", "redirect_hop": 0, "method": "GET",
+            }
+            manifest = {"01": reader}
+            self.assertEqual(audit_egress.audit_entries([item], manifest), [])
+            for bad in [dict(item, url=target + "/other"), dict(item, requested_url=target + "?x"),
+                        dict(item, reader_url=reader + "/"), dict(item, method="POST"),
+                        dict(item, redirect_hop=1), dict(item, host="github.com")]:
+                self.assertTrue(audit_egress.audit_entries([item, bad], manifest))
+            del item["reader_url"]
+            self.assertTrue(audit_egress.audit_entries([item], manifest))
+
+        for path in ["/blob/main/../key", "/issues/1?x", "/pull/1/other", "/blob/main/a%2fb"]:
+            self.assertIsNone(audit_egress.github_api_url("https://github.com/org/repo" + path))
 
     def test_clean_synthetic_run_passes(self) -> None:
         with tempfile.TemporaryDirectory() as temp:

@@ -24,38 +24,17 @@ awareness. This file picks up where that ends.
 
 ## Remaining backlog
 
-### 1. Strict citation verify-then-include (defer)
+### 1. Check claim support
 
-Scout now commits every card's `Source URL` upstream, and expand's
-first action is a `content.js` fetch on that committed URL -- so URL
-fabrication is structurally unlikely (see "Recently shipped: source-
-first pipeline" below). The remaining risk is **claim drift**: the
-fetched page is real but the card's claim about it isn't supported by
-what was fetched. A model-as-judge pass after expand could catch this
-(read card body + content.js result, flag mismatches), but no live
-case has surfaced yet. Revisit if a future audit finds a card whose
-URL resolves but whose claims don't match the page content.
+The rendered link now has to match the URL bound to the signal. Review
+a sample of snippet leads and implementation claims against the attached
+text. Compare selective full-text retrieval before adding a judge call.
 
-### 2. Bounded timeouts around the synthesis stages
+### 2. Measure the scout pilot
 
-`run_pi_retry` has no per-attempt timeout. That is why `2026-08-30`
-burned roughly three hours to fail: distill returned 0 bytes on all
-three attempts, and each empty attempt sat for ~61 minutes first.
-
-The glm-5.3 swap addressed the *cause* of those particular stalls, not
-the class. A provider stall on any model still costs
-`PI_PULSE_SYNTH_RETRIES` x (however long the provider takes to give
-up). Historic evidence, with latency uncorrelated to input size:
-
-| run | stage latencies |
-|---|---|
-| 2026-08-12 | distill 3147s |
-| 2026-08-16 | distill 4058s |
-| 2026-08-25 | distill 1916s, scout 2831s, plan 838s |
-
-The lever is a `timeout` wrapper (say `PI_PULSE_STAGE_TIMEOUT`) around
-each attempt inside `run_pi_retry`, so a stalled attempt is abandoned
-and resampled rather than waited out.
+Use `python3 sources/review_outcomes.py --age-days 7` after the final
+delivery has aged seven days. Weigh the whole brief alongside declared
+picks. Hold the model fixed during the trial.
 
 ### 3. If glm-5.3-flash is ever adopted, map `off` to null
 
@@ -77,6 +56,11 @@ stall-immune metrics: tool calls, unique URLs, `signals: raw=/kept=`,
 and the grounding fetch-vs-fallback ratio.
 
 ## Recently shipped
+
+- The runner now bounds each Pi attempt, reads Anki immediately after sync,
+  batches compatible sesh exports, checks the feedback index after delivery
+  and records delivery time separately. See README for the source cooldowns,
+  review controls and weekly evidence requirements.
 
 -   **Automatic weekly profile update (2026-11-08).** The human-gated
     profile-suggest step (entry below) never ran: the profile went

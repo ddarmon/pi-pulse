@@ -7,14 +7,12 @@ Run from the repo root:
 Covers the `## Tendencies` per-tag summary (counts, signed one-decimal
 means, tags without rows omitted), the empty-window stub (byte-compared
 so the pulse.sh guard's printf stays in sync), and the grouped section
-structure that pulse.sh's census log line greps/awks over -- the exact
-shell snippet is replicated in a subprocess test.
+structure and displayed counts the run log reports.
 """
 
 from __future__ import annotations
 
 import json
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -29,25 +27,7 @@ import build_feedback_digest  # noqa: E402
 # byte-identical to render([], 14).
 EMPTY_STUB = "# Recent feedback (last 14 days)\n\n(no feedback in window)\n"
 
-# Mirrors the census snippet in pulse.sh (step 4). If the shell changes,
-# update this copy -- the test exists to catch drift in the digest's
-# section structure that would silently zero the census.
-CENSUS_SH = r"""
-if grep -q '^(no feedback in window)$' "$1"; then
-  printf 'empty'
-else
-  awk '
-    /^## Valued /           {sec="v"; next}
-    /^## Neutral /          {sec="n"; next}
-    /^## Not valued /       {sec="x"; next}
-    /^## Avoid candidates / {sec="a"; next}
-    /^## /                  {sec="";  next}
-    /^- / { if (sec=="v") v++; else if (sec=="n") n++;
-            else if (sec=="x") x++; else if (sec=="a") a++ }
-    END { printf "%d valued / %d neutral / %d not-valued / %d avoid", v, n, x, a }
-  ' "$1"
-fi
-"""
+census = build_feedback_digest.census
 
 
 def row(rating: int, tag: str = "tracked", title: str = "A card", note: str = "") -> dict:
@@ -58,22 +38,6 @@ def row(rating: int, tag: str = "tracked", title: str = "A card", note: str = ""
         "title": title,
         "note": note,
     }
-
-
-def census(digest_text: str) -> str:
-    with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as f:
-        f.write(digest_text)
-        path = f.name
-    try:
-        out = subprocess.run(
-            ["bash", "-c", CENSUS_SH, "census", path],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        return out.stdout
-    finally:
-        Path(path).unlink()
 
 
 class TendenciesTests(unittest.TestCase):
@@ -141,7 +105,7 @@ class EmptyWindowTests(unittest.TestCase):
 
 
 class SectionStructureTests(unittest.TestCase):
-    """pulse.sh's census greps these headings; keep them verbatim."""
+    """Keep the digest headings stable for the model prompts."""
 
     ROWS = [
         row(2, title="Great one", note="more of this"),
@@ -163,17 +127,16 @@ class SectionStructureTests(unittest.TestCase):
             self.assertIn(f"\n{heading}\n", f"\n{text}")
 
     def test_census_counts_grouped_entries(self) -> None:
-        # rating -2 rows appear in both Not valued and Avoid candidates,
-        # so not-valued=2 (the -1 and the -2) and avoid=1.
+        # Avoid marks have their own section.
         text = build_feedback_digest.render(self.ROWS, 14)
-        self.assertEqual(census(text), "3 valued / 1 neutral / 2 not-valued / 1 avoid")
+        self.assertEqual(census(text), "6 ratings, 6 shown, 0 omitted (3 valued / 1 neutral / 1 not-valued / 1 avoid shown)")
 
     def test_census_ignores_tendencies_lines(self) -> None:
         # Tendencies entries also start with "- " but sit under their own
-        # heading; the awk's catch-all `/^## /` must reset the section.
+        # heading and do not represent additional marks.
         text = build_feedback_digest.render([row(1), row(1, tag="bridge")], 14)
         self.assertIn("## Tendencies", text)
-        self.assertEqual(census(text), "2 valued / 0 neutral / 0 not-valued / 0 avoid")
+        self.assertEqual(census(text), "2 ratings, 2 shown, 0 omitted (2 valued / 0 neutral / 0 not-valued / 0 avoid shown)")
 
 
 class DeliveryWindowTests(unittest.TestCase):
@@ -259,6 +222,11 @@ class TruncationTests(unittest.TestCase):
         self.assertEqual(valued.count("\n- "), 3)
         self.assertIn("- (... and 3 more not shown)", valued)
 
+    def test_two_overflow_lines_do_not_count_as_examples(self) -> None:
+        text = build_feedback_digest.render([row(1)] * 32 + [row(0)] * 28, 14, 20)
+        self.assertEqual(census(text), "60 ratings, 40 shown, 20 omitted "
+                         "(20 valued / 20 neutral / 0 not-valued / 0 avoid shown)")
+
     def test_no_overflow_line_when_under_cap(self) -> None:
         text = build_feedback_digest.render(self._rows(2), 14, max_per_section=5)
         self.assertNotIn("more not shown", text)
@@ -278,7 +246,7 @@ class TruncationTests(unittest.TestCase):
     def test_default_zero_is_unlimited(self) -> None:
         text = build_feedback_digest.render(self._rows(5), 14)
         self.assertNotIn("more not shown", text)
-        self.assertEqual(census(text), "5 valued / 0 neutral / 0 not-valued / 0 avoid")
+        self.assertEqual(census(text), "5 ratings, 5 shown, 0 omitted (5 valued / 0 neutral / 0 not-valued / 0 avoid shown)")
 
 
 class DroppedRowFilterTests(unittest.TestCase):

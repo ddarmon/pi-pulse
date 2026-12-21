@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Collect recent sesh sessions for the distill stage.
 
-Uses `sesh sessions` JSON to find sessions within the last --since N
+Uses sesh discovery to find sessions within the last --since N
 days, groups them by project path, and emits the markdown export of
 each (truncated head + tail). Provides a view of recent coding work
 to feed the distill prompt. Requires `sesh` on $PATH; see
@@ -24,24 +24,27 @@ joining or leaving the archive need no config change.
 Either way sesh reports a host per session, exposed on each ### line
 and selectable with --host.
 
-One shared-state hazard applies to both: aggregation mode and local
-mode use the same index under ~/.cache/sesh, and a refresh in either
-overwrites the other's. Since this runs unattended on a machine whose
-owner also uses sesh interactively, aggregation calls are given their
-own XDG_CACHE_HOME rather than clobbering the interactive index.
+Aggregation uses an isolated XDG_CACHE_HOME. With a recognized sesh
+0.27.0 virtualenv, one discovery supplies all exports and Pulse caches
+excerpts there. Other installations use CLI export, which cannot safely
+disambiguate duplicate IDs within a provider.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
-from collections import defaultdict
+import tempfile
+from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from time import perf_counter
+
 
 def truncate(text: str, max_chars: int) -> str:
     if len(text) <= max_chars:
@@ -123,6 +126,129 @@ def find_sesh(explicit: str | None) -> str:
     sys.exit(1)
 
 
+# Keep private API access pinned. Reuse discovery's Codex providers because
+# constructing one per export would rescan every rollout for child threads.
+BATCH_VERSION = "0.27.0"
+UNSUPPORTED = 78
+
+
+def batch_python(binary: str) -> Path | None:
+    """Recognize a Python console script installed in its own virtualenv."""
+    path = Path(binary).resolve()
+    if not (path.parent.parent / "pyvenv.cfg").is_file():
+        return None
+    try:
+        with path.open("rb") as f:
+            first = f.readline(4096).rstrip()
+            if b"from sesh.cli import main" not in f.read(4096):
+                return None
+    except OSError:
+        return None
+    for name in ("python3", "python"):
+        interpreter = path.with_name(name)
+        if first == b"#!" + os.fsencode(interpreter) and os.access(interpreter, os.X_OK):
+            return interpreter
+    return None
+
+
+def discover(root: Path):
+    from sesh.cache import SessionCache, _session_to_dict
+    from sesh.discovery import _aggregated_providers, _run_discovery
+    from sesh.providers.codex import CodexProvider
+
+    cache = SessionCache()
+    providers = []
+    for host in sorted(root.iterdir()):
+        if host.is_dir() and not host.name.startswith("."):
+            providers.extend(_aggregated_providers(host, host.name, cache))
+    _, groups = _run_discovery(providers, cache)
+    cache.save()
+    codex = {p.host: p for p in providers if isinstance(p, CodexProvider)}
+    return [_session_to_dict(s) for group in groups.values() for s in group], codex
+
+
+def cache_key(row, session, provider, budget):
+    """Cache only layouts where we can enumerate all Markdown inputs."""
+    if not session.source_path:
+        return None
+    files = [Path(session.source_path)]
+    if row["provider"] == "codex":
+        files.extend(Path(c["file_path"]) for c in provider._subagents_by_root.get(session.id, []))
+    elif row["provider"] == "claude":
+        from sesh.providers.claude import _session_files
+        # Agent sidecars and workflow layouts can vary. Render those afresh.
+        if not files[0].is_dir() or any(provider._subagent_files(session)):
+            return None
+        files = _session_files(files[0], session.id)
+    elif row["provider"] != "pi":
+        return None
+
+    revisions = []
+    for path in files:
+        stat = path.stat()
+        revisions.append((str(path.resolve()), stat.st_dev, stat.st_ino, stat.st_size,
+                          stat.st_mtime_ns, stat.st_ctime_ns))
+    key = [BATCH_VERSION, "md-default-agents-v1", budget, row, revisions]
+    return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
+
+
+def batch_excerpt(row, root, codex, budget, previous, current, times):
+    from sesh.cache import _dict_to_session
+    from sesh.cli import _provider_for_session
+    from sesh.export import format_session_markdown
+    from sesh.models import filter_messages
+
+    session = _dict_to_session(row)
+    provider = (codex[session.host] if row["provider"] == "codex"
+                else _provider_for_session(session, root))
+    key = cache_key(row, session, provider, budget)
+    if key in previous:
+        current[key] = previous[key]
+        return previous[key]
+
+    start = perf_counter()
+    messages = filter_messages(provider.get_messages(session))
+    agents = []
+    if hasattr(provider, "load_subagents"):
+        agents = [(meta, filter_messages(body)) for meta, body in provider.load_subagents(session)]
+    times["load"] += perf_counter() - start
+    start = perf_counter()
+    md = format_session_markdown(session, messages, agents) + "\n"
+    md = md.replace("\r\n", "\n").replace("\r", "\n")  # match subprocess text mode
+    times["render"] += perf_counter() - start
+    start = perf_counter()
+    result = len(md), truncate(md, budget)
+    times["truncate"] += perf_counter() - start
+    if key and messages and key == cache_key(row, session, provider, budget):
+        current[key] = result
+    return result
+
+
+def read_excerpts(path):
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {k: v for k, v in data.items() if isinstance(v, list) and len(v) == 2
+                    and isinstance(v[0], int) and isinstance(v[1], str)}
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def save_excerpts(path, data):
+    # Retain only excerpts from the current window.
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as f:
+            tmp = Path(f.name)
+            json.dump(data, f)
+        tmp.replace(path)
+    except OSError as exc:
+        print(f"WARN: could not save sesh excerpts: {exc}", file=sys.stderr)
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--since", type=int, default=7, help="Days of history (default: 7)")
@@ -197,6 +323,8 @@ def main() -> int:
         default=[],
         help="Drop sessions whose project_path is this directory or a descendant. Repeatable.",
     )
+    ap.add_argument("--cli-only", action="store_true", help="Disable batch export and excerpt caching")
+    ap.add_argument("--batch-worker", action="store_true", help=argparse.SUPPRESS)
     args = ap.parse_args()
 
     sesh = find_sesh(args.sesh)
@@ -214,6 +342,22 @@ def main() -> int:
             file=sys.stderr,
         )
         return 2
+
+    if args.batch_worker:
+        os.environ["XDG_CACHE_HOME"] = str(args.sesh_cache_dir.expanduser().resolve())
+        try:
+            import sesh as package
+        except ImportError:
+            return UNSUPPORTED
+        if not (args.archive_root or args.aggregation_root) or getattr(package, "__version__", None) != BATCH_VERSION:
+            return UNSUPPORTED
+    elif (args.archive_root or args.aggregation_root) and not args.cli_only:
+        interpreter = batch_python(sesh)
+        if interpreter:
+            status = subprocess.call([str(interpreter), "-I", str(Path(__file__).resolve()),
+                                      "--batch-worker", *sys.argv[1:]])
+            if status != UNSUPPORTED:
+                return status
 
     # Both options end at the same place: an aggregation root for sesh.
     agg_root: Path | None = None
@@ -237,8 +381,7 @@ def main() -> int:
         root_flags = ["--aggregation-root", str(agg_root)]
         # Must be absolute: the XDG base-directory spec requires a relative
         # XDG_CACHE_HOME to be IGNORED, so a relative value here silently
-        # falls back to ~/.cache and this refresh overwrites the interactive
-        # index -- the exact clobber this is here to prevent.
+        # falls back to ~/.cache and shares state with interactive use.
         cache = args.sesh_cache_dir.expanduser().resolve()
         cache.mkdir(parents=True, exist_ok=True)
         env["XDG_CACHE_HOME"] = str(cache)
@@ -269,27 +412,26 @@ def main() -> int:
         except (OSError, RuntimeError) as exc:
             print(f"WARN: could not resolve --exclude-cwd {raw!r}: {exc}", file=sys.stderr)
 
-    # Build/refresh the index. sesh CLI subcommands like `sessions` and
-    # `export` require an index; if it is missing or stale, every call
-    # fails with exit 1 and pulse.sh dies under `set -e`. Refresh is
-    # idempotent and takes a few seconds.
-    try:
-        subprocess.check_call(
-            sesh_cmd("refresh"),
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=env,
-        )
-    except subprocess.CalledProcessError as exc:
-        print(f"WARN: `sesh refresh` failed: {exc}", file=sys.stderr)
-
-    try:
-        raw = subprocess.check_output(sesh_cmd("sessions"), text=True, env=env)
-    except subprocess.CalledProcessError as exc:
-        print(f"ERROR: `sesh sessions` failed: {exc}", file=sys.stderr)
-        return 1
-
-    sessions = json.loads(raw)
+    times = dict.fromkeys(("discovery", "load", "render", "truncate", "cli_export"), 0.0)
+    start = perf_counter()
+    previous, current = {}, {}
+    if args.batch_worker:
+        sessions, codex = discover(agg_root)
+        excerpt_file = cache / "pulse-excerpts.json"
+        previous = read_excerpts(excerpt_file)
+        print(f"# sesh {BATCH_VERSION} batch", file=sys.stderr)
+    else:
+        print("# sesh CLI (no excerpt cache)", file=sys.stderr)
+        try:
+            subprocess.check_call(sesh_cmd("refresh"), stdout=subprocess.DEVNULL, env=env)
+            sessions = json.loads(subprocess.check_output(sesh_cmd("sessions"), text=True, env=env))
+        except (subprocess.CalledProcessError, ValueError) as exc:
+            print(f"ERROR: sesh discovery failed: {exc}", file=sys.stderr)
+            return 1
+    times["discovery"] = perf_counter() - start
+    identities = Counter((s["provider"], s["id"]) for s in sessions)
+    seen = set()
+    duplicates = 0
     cutoff = datetime.now(timezone.utc) - timedelta(days=args.since)
 
     recent: list[dict] = []
@@ -318,6 +460,18 @@ def main() -> int:
             except (OSError, RuntimeError):
                 if any(path == str(e) or path.startswith(str(e) + os.sep) for e in excludes):
                     continue
+        if args.batch_worker and s.get("source_path"):
+            identity = (s.get("host"), s["provider"], s["id"], Path(s["source_path"]).resolve())
+            if identity in seen:
+                duplicates += 1
+                continue
+            seen.add(identity)
+        elif not args.batch_worker and (
+            s["id"] == "last" or s["id"].startswith("-") or identities[s["provider"], s["id"]] > 1
+        ):
+            # CLI export takes only provider + ID, even with a host filter.
+            print("ERROR: ambiguous sesh ID, CLI cannot select the correct source", file=sys.stderr)
+            return 1
         recent.append(s)
 
     scope = ""
@@ -329,7 +483,6 @@ def main() -> int:
 
     if not recent:
         print("(no sessions in window)")
-        return 0
 
     by_project: dict[str, list[dict]] = defaultdict(list)
     for s in recent:
@@ -349,21 +502,32 @@ def main() -> int:
             print(f"_Summary:_ {summary}")
             print()
             try:
-                md = subprocess.check_output(
-                    sesh_cmd("export", sid, "--provider", provider, "--format", "md"),
-                    text=True,
-                    stderr=subprocess.DEVNULL,
-                    env=env,
-                )
-            except subprocess.CalledProcessError as exc:
-                print(f"_(export failed: {exc})_\n")
+                if args.batch_worker:
+                    length, truncated = batch_excerpt(
+                        s, agg_root, codex, args.max_chars, previous, current, times)
+                else:
+                    start = perf_counter()
+                    md = subprocess.check_output(
+                        sesh_cmd("export", sid, "--provider", provider, "--format", "md"),
+                        text=True, env=env)
+                    times["cli_export"] += perf_counter() - start
+                    start = perf_counter()
+                    length, truncated = len(md), truncate(md, args.max_chars)
+                    times["truncate"] += perf_counter() - start
+            except Exception as exc:
+                print(f"WARN: sesh export failed: {exc}", file=sys.stderr)
+                print("_(export failed)_\n")
                 continue
-            total_in += len(md)
-            truncated = truncate(md, args.max_chars)
+            total_in += length
             total_out += len(truncated)
             print(truncated)
             print()
 
+    if args.batch_worker:
+        save_excerpts(excerpt_file, current)
+    hits = len(current.keys() & previous.keys())
+    stages = " ".join(f"{name}={duration:.3f}s" for name, duration in times.items())
+    print(f"# sesh {stages} cache_hits={hits} duplicate_sources={duplicates}", file=sys.stderr)
     print(
         f"\n# Bundle stats: {total_in} chars in, {total_out} chars out",
         file=sys.stderr,

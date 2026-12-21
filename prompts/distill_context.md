@@ -37,6 +37,9 @@ Rules:
 -   Cite the input that triggered each bullet, in parentheses:
     `(chats)`, `(sesh)`, `(anki)`, or `(interests)`. Multiple sources
     okay: `(chats, sesh)`.
+-   Where the source explicitly dates an activity, include one `[activity YYYY-MM-DD]`
+    per distinct underlying date on that bullet. Omit dates when unknown.
+    Never infer a date from the run date, collection window, or durable profile.
 -   This memo feeds a research agent. A vague memo produces a generic
     brief; a specific memo produces a useful brief.
 -   Markdown only. No preamble or sign-off -- start with `# Memo:` and

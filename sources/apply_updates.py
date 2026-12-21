@@ -14,8 +14,9 @@ The proposal parsing and the three apply operations are pure functions
 (line-list in, line-list out) so they can be unit-tested; only the
 prompt loop needs a TTY.
 
-`--auto` is the unattended mode pulse.sh runs weekly: every proposal
-applies except one that touches the `## Avoid` section (an ADD into it,
+`--auto` is the unattended mode pulse.sh runs weekly: DEMOTEs and
+proposals with insufficient dated evidence stay for review, as does
+anything that touches the `## Avoid` section (an ADD into it,
 or an EDIT/DEMOTE whose matched target sits in it). Those are left for
 the reader, because the Avoid list is the reader's veto and changes only
 by hand. `--report` writes a JSON record of what applied, what was left,
@@ -215,6 +216,23 @@ def apply_one(lines: list[str], p: dict) -> tuple[list[str], bool, str]:
     return lines, False, f"unknown proposal type: {t!r}"
 
 
+CITATION = re.compile(r"\[([AF]\d+) (\d{4}-\d{2}-\d{2})\]")
+
+
+def evidence_problem(p: dict, available: set[tuple[str, str]]) -> str:
+    """Check references and distinct days. Topic relevance still requires judgment."""
+    cited = set(CITATION.findall(p.get("evidence", "")))
+    if not cited or not cited <= available:
+        return "missing or unknown evidence citation"
+    if p["type"] == "ADD" and len({day for _, day in cited}) < 2:
+        return "addition needs evidence on two distinct dates"
+    if p["type"] == "EDIT" and not any(ref.startswith("A") for ref, _ in cited):
+        return "edit needs dated activity"
+    if not BULLET.match(p.get("text", "")):
+        return "missing replacement bullet"
+    return ""
+
+
 # --- interactive driver ------------------------------------------------
 
 
@@ -252,10 +270,11 @@ def main() -> int:
     mode.add_argument(
         "--auto",
         action="store_true",
-        help="apply every proposal except those touching ## Avoid, without prompting",
+        help="hold demotions and ## Avoid changes for manual review",
     )
     ap.add_argument("--dry-run", action="store_true", help="report what would change; write nothing")
     ap.add_argument("--report", type=Path, default=None, help="write a JSON record of the outcome here")
+    ap.add_argument("--evidence-input", type=Path, help="check automatic changes against this dated input bundle")
     ap.add_argument("--run-id", default="", help="RUN_ID recorded in the report")
     ap.add_argument("--model", default="", help="model name recorded in the report")
     args = ap.parse_args()
@@ -276,6 +295,7 @@ def main() -> int:
         print("apply_updates needs a TTY (or use --accept-all / --auto / --dry-run).", file=sys.stderr)
         return 1
 
+    available = set(CITATION.findall(args.evidence_input.read_text())) if args.evidence_input else None
     applied: list[dict] = []
     left: list[dict] = []
     deferred: list[tuple[dict, str]] = []
@@ -285,6 +305,19 @@ def main() -> int:
             left.append({**summarize(p), "reason": "touches ## Avoid; the Avoid list changes only by hand"})
             print("  -> LEFT FOR YOU: touches ## Avoid")
             continue
+        if args.auto and p["type"] == "DEMOTE":
+            match = _find_unique(lines, p.get("target", ""))
+            if isinstance(match, str):
+                deferred.append((p, match))
+            else:
+                left.append({**summarize(p), "reason": "demotions require manual review"})
+            continue
+        if args.auto and available is not None and p["type"] in ("ADD", "EDIT"):
+            reason = evidence_problem(p, available)
+            if reason:
+                left.append({**summarize(p), "reason": reason})
+                print(f"  -> LEFT FOR YOU: {reason}")
+                continue
         if interactive:
             try:
                 ans = input("apply? [y]es / [n]o / [q]uit: ").strip().lower()
@@ -329,7 +362,7 @@ def main() -> int:
         print("\nno changes applied.")
 
     if left:
-        print(f"\n{len(left)} proposal(s) left for you (they touch ## Avoid).")
+        print(f"\n{len(left)} proposal(s) left for your review.")
     if deferred:
         print(f"\n{len(deferred)} proposal(s) could not be applied automatically:")
         for p, msg in deferred:

@@ -21,9 +21,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
-from datetime import date
+import tempfile
+from datetime import date, datetime
 from pathlib import Path
 
 from append_seen import MD_LINK, normalize
@@ -63,26 +65,61 @@ def parse_cards(brief_md: str) -> list[dict]:
     return cards
 
 
-def parse_feedback(feedback_md: str) -> list[dict]:
-    """Return [{card, rating, note}] for rated (non-skip) cards."""
-    rated: list[dict] = []
-    last: dict | None = None
-    for line in feedback_md.splitlines():
-        if line.startswith("#"):
-            continue
-        rm = RATING_LINE.match(line)
+REASONS = ("already knew", "too similar", "weak evidence", "wrong time")
+TIME_FIELDS = ("first_rated_at", "last_edited_at")
+
+
+def parse_feedback_file(text: str) -> tuple[list[str], list[dict]]:
+    """Return (header_lines, entries). Each entry may include review metadata."""
+    lines = text.splitlines()
+    first = next((i for i, ln in enumerate(lines) if RATING_LINE.match(ln)), len(lines))
+    header = lines[:first]
+    entries: list[dict] = []
+    for ln in lines[first:]:
+        rm = RATING_LINE.match(ln)
         if rm:
             mark = rm.group("mark").strip()
-            num = int(rm.group("num"))
-            if mark in MARKS:
-                last = {"card": num, "rating": MARKS[mark], "note": ""}
-                rated.append(last)
-            else:
-                last = None  # unrated -> skip, and detach any note
+            entries.append(
+                {
+                    "num": int(rm.group("num")),
+                    "mark": mark if mark in MARKS else "",
+                    "title": rm.group("title").strip(),
+                    "note": "",
+                }
+            )
             continue
-        nm = NOTE_LINE.match(line)
-        if nm and last is not None:
-            last["note"] = nm.group("note")
+        nm = NOTE_LINE.match(ln)
+        if nm and entries:
+            entries[-1]["note"] = nm.group("note")
+        if entries and ln.startswith("    "):
+            key, _, value = ln.strip().partition(": ")
+            if key == "reason" and value in REASONS and entries[-1]["mark"] == "=":
+                entries[-1][key] = value
+            elif key == "saved" and value == "yes":
+                entries[-1][key] = True
+            elif key in TIME_FIELDS:
+                try:
+                    if datetime.fromisoformat(value).tzinfo:
+                        entries[-1][key] = value
+                except ValueError:
+                    pass
+    return header, entries
+
+
+def parse_feedback(feedback_md: str, *, metadata=False) -> list[dict]:
+    """Keep the legacy parse result. Include recorded edit times for ingestion."""
+    rated = []
+    for entry in parse_feedback_file(feedback_md)[1]:
+        if not entry["mark"]:
+            continue
+        note = entry["note"]
+        if entry.get("reason"):
+            note = (entry["reason"] + ". " + note).strip()
+        row = {"card": entry["num"], "rating": MARKS[entry["mark"]], "note": note}
+        if metadata:
+            row.update({key: entry.get(key) for key in TIME_FIELDS})
+            row["reason"] = entry.get("reason")
+        rated.append(row)
     return rated
 
 
@@ -96,7 +133,7 @@ def rows_for_run(run_id: str, feedback_path: Path, brief_path: Path) -> list[dic
         return None
 
     cards = parse_cards(brief_path.read_text(errors="replace"))
-    rated = parse_feedback(feedback_path.read_text(errors="replace"))
+    rated = parse_feedback(feedback_path.read_text(errors="replace"), metadata=True)
     today = date.today().isoformat()
 
     rows: list[dict] = []
@@ -110,12 +147,10 @@ def rows_for_run(run_id: str, feedback_path: Path, brief_path: Path) -> list[dic
         rows.append(
             {
                 "run_id": run_id,
-                "card": n,
+                **r,
                 "title": card["title"],
                 "url": card["url"],
                 "tag": card["tag"],
-                "rating": r["rating"],
-                "note": r["note"],
                 "date": today,
             }
         )
@@ -146,11 +181,19 @@ def rewrite_ledger(ledger: Path, run_ids: set[str], new_rows: list[dict]) -> Non
                 kept.append(line)
 
     ledger.parent.mkdir(parents=True, exist_ok=True)
-    with ledger.open("w") as fh:
-        for line in kept:
-            fh.write(line + "\n")
-        for row in new_rows:
-            fh.write(json.dumps(row) + "\n")
+    # An interrupted sweep must leave either the old ledger or the complete new one.
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(mode="w", dir=ledger.parent, delete=False) as fh:
+            tmp = Path(fh.name)
+            for line in kept:
+                fh.write(line + "\n")
+            for row in new_rows:
+                fh.write(json.dumps(row) + "\n")
+        os.replace(tmp, ledger)
+    finally:
+        if tmp:
+            tmp.unlink(missing_ok=True)
 
 
 def main() -> int:
