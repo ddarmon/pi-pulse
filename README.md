@@ -215,9 +215,15 @@ again.
 -   **Empty Anki section.** Anki desktop must be running with
     AnkiConnect. The pipeline writes a warning to `logs/stderr.log` and
     continues.
--   **Ollama not reachable.** `pulse.sh` falls back to `ollama serve` in
-    the background, but on a cold boot the first `pi` call may time out.
-    Re-run.
+-   **Ollama not reachable.** Start the configured Ollama service or
+    proxy before running Pulse. Pulse leaves the service running. It
+    requests `/models` under `PI_PULSE_OLLAMA_BASE_URL` for up to 30
+    seconds, with a three-second limit per request. A valid model list
+    confirms that the endpoint responds. It does not check cloud sign-in
+    or run a model. See `logs/<RUN_ID>/ollama.log` for each attempt.
+    A failed daily check stops the run before collection. Optional
+    introduction rewrites and weekly updates check availability only
+    when needed and can fail without blocking delivery.
 -   **Web search returns nothing.** Confirm `BRAVE_API_KEY` is present in
     `.env`, then inspect `logs/<RUN_ID>/egress.log` and `scout.err`.
 -   **Security audit refuses delivery.** Inspect `logs/<RUN_ID>/egress.md`.
