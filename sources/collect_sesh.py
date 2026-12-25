@@ -27,7 +27,8 @@ and selectable with --host.
 Aggregation uses an isolated XDG_CACHE_HOME. With a recognized sesh
 0.27.0 virtualenv, one discovery supplies all exports and Pulse caches
 excerpts there. Other installations use CLI export, which cannot safely
-disambiguate duplicate IDs within a provider.
+disambiguate duplicate IDs within a provider, so those sessions are
+skipped with a warning.
 """
 
 from __future__ import annotations
@@ -469,9 +470,13 @@ def main() -> int:
         elif not args.batch_worker and (
             s["id"] == "last" or s["id"].startswith("-") or identities[s["provider"], s["id"]] > 1
         ):
-            # CLI export takes only provider + ID, even with a host filter.
-            print("ERROR: ambiguous sesh ID, CLI cannot select the correct source", file=sys.stderr)
-            return 1
+            # CLI export takes only provider + ID, even with a host filter, so
+            # it could return the wrong session. Skip this one: a single
+            # repeated ID must not cost the whole brief. pulse.sh records the
+            # warning as a collection gap.
+            print("WARN: skipped a session whose ID the sesh CLI cannot resolve to one source",
+                  file=sys.stderr)
+            continue
         recent.append(s)
 
     scope = ""

@@ -72,4 +72,13 @@ class BatchTest(unittest.TestCase):
         selected = self.collect("--host", "b").stdout
         self.assertIn("reply third", selected)
         self.assertNotIn("reply first", selected)
-        self.assertNotEqual(self.collect("--cli-only", "--host", "b", check=False).returncode, 0)
+
+    def test_cli_skips_ambiguous_ids_and_keeps_the_rest(self):
+        self.rollout("b", "third", "third")
+        other = self.rollout("b", "other", "unique")
+        other.write_text(other.read_text().replace('"shared"', '"distinct"'))
+        result = self.collect("--cli-only")
+        self.assertEqual(result.stderr.count("WARN: skipped a session"), 2)
+        self.assertIn("reply unique", result.stdout)
+        for text in ("first", "third"):
+            self.assertNotIn("reply " + text, result.stdout)
