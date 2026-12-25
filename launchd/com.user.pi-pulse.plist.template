@@ -20,8 +20,8 @@
   ~/Documents without any prompt, the expand guard fetch fails with EPERM,
   and the run aborts at the egress audit.
 
-  Secrets (BRAVE_API_KEY, etc.) belong in {{REPO}}/.env, which the guard
-  and pulse.sh read directly. launchd does NOT inherit your shell profile
+  Secrets (BRAVE_API_KEY, etc.) belong in the macOS login Keychain or in
+  {{REPO}}/.env, which the guard reads directly. launchd does NOT inherit your shell profile
   (~/.zprofile, ~/.zshrc), so keys exported only there will be missing at
   run time. Do not duplicate secrets into the EnvironmentVariables block
   below.

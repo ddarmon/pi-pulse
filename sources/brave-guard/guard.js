@@ -1,8 +1,10 @@
+import { execFileSync } from "node:child_process";
 import dns from "node:dns/promises";
 import fs from "node:fs";
 import http from "node:http";
 import https from "node:https";
 import net from "node:net";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -65,6 +67,25 @@ export function readEnvValue(name, envPath = null) {
     if (match && match[1] === name) return unquoteEnvValue(match[2]);
   }
   return null;
+}
+
+/**
+ * Read one generic password from the macOS login Keychain, or null. The time
+ * limit keeps an unattended run from hanging on a permission dialog.
+ */
+export function readKeychainValue(name, run = execFileSync) {
+  if (process.platform !== "darwin") return null;
+  try {
+    const args = ["find-generic-password", "-a", os.userInfo().username, "-s", name, "-w"];
+    const value = run("/usr/bin/security", args, {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 5_000,
+    }).trim();
+    return value || null;
+  } catch {
+    return null; // Not stored, or the Keychain is locked.
+  }
 }
 
 function egressLogPath() {
@@ -546,10 +567,13 @@ export async function braveSearch(rawQuery, options = {}) {
     : null;
   // The key is deliberately read by the broker, not inherited by the Pi
   // model process. pulse.sh invokes Pi and these CLIs with BRAVE_API_KEY unset.
-  const apiKey = readEnvValue("BRAVE_API_KEY") || (options.allowProcessEnv ? process.env.BRAVE_API_KEY : null);
+  // A value in .env wins; otherwise the key comes from the macOS Keychain.
+  const apiKey = readEnvValue("BRAVE_API_KEY")
+    || (options.readKeychain || readKeychainValue)("BRAVE_API_KEY")
+    || (options.allowProcessEnv ? process.env.BRAVE_API_KEY : null);
   if (!apiKey) {
     logEgress({ event: "rejected", kind: "search", query, query_length: query.length, error: "missing-api-key" });
-    throw new GuardError("BRAVE_API_KEY is missing from .env", "missing-api-key");
+    throw new GuardError("BRAVE_API_KEY is missing from .env and the macOS Keychain", "missing-api-key");
   }
 
   const params = new URLSearchParams({ q: query, count: String(count), country });

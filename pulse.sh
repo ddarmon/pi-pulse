@@ -44,8 +44,8 @@
 #   PI_PULSE_NOTES_DIR        Directory tree of YYYY/MM/DD/*.md notes
 #   PI_PULSE_DELIVERY         Directory to copy the daily brief into
 #   PI_PULSE_ANKI_SEARCH      Path to anki_search.py (optional)
-#   BRAVE_API_KEY             Brave Search key read directly from .env by
-#                             the guarded broker (never exported to Pi)
+#   BRAVE_API_KEY             Brave Search key read by the guarded broker from
+#                             .env or the macOS Keychain (never exported to Pi)
 #   PI_PULSE_RUN_ID           Override the run identifier (default:
 #                             current date-time as YYYY-MM-DD-HHMM)
 #   PI_PROVIDER               Pi provider (default: ollama)
