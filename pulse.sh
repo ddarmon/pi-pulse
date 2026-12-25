@@ -39,6 +39,7 @@
 # Per-run logs land in logs/${RUN_ID}/:
 #   distill.log.md  scout.log.md  plan.log.md  expand.log.md
 #   egress.log  egress.md  capabilities.jsonl  dropped.md  summary.md  *.err
+#   ollama.log  Endpoint readiness attempts, when a stage uses Ollama
 #
 # Configuration (env vars; see .env.example):
 #   PI_PULSE_NOTES_DIR        Directory tree of YYYY/MM/DD/*.md notes
@@ -301,18 +302,22 @@ newest_session() {
 
 run_start=$SECONDS
 # 0. Sanity: make sure ollama is up. Cloud-routed models still need the
-# local daemon to proxy. Start it if any stage's resolved provider is ollama.
-needs_ollama=0
-for _prov in "$DISTILL_PROVIDER" "$SCOUT_PROVIDER" "$PLAN_PROVIDER" "$EXPAND_PROVIDER" "$LEDE_PROVIDER"; do
-  [[ "$_prov" == "ollama" ]] && needs_ollama=1
-done
-if [[ "$needs_ollama" == 1 ]]; then
-  if ! curl -sf --max-time 3 http://127.0.0.1:11434/api/version >/dev/null; then
-    log "ollama not reachable on 11434; starting in background"
-    nohup ollama serve >/dev/null 2>&1 &
-    sleep 5
-  fi
-fi
+# configured gateway. Its service manager owns startup and recovery.
+check_ollama() {
+  local stage=$1 provider
+  shift
+  for provider in "$@"; do
+    [[ "$provider" == ollama ]] || continue
+    if python3 sources/check_ollama.py "$PI_AGENT_DIR/models.json" "$stage" \
+         >>"$LOG_DIR/ollama.log" 2>&1; then
+      log "Ollama ready for $stage"
+      return 0
+    fi
+    log "Ollama unavailable for $stage. See $LOG_DIR/ollama.log"
+    return 1
+  done
+  return 0
+}
 
 # 0a2. The catalog must actually describe every model this run uses. An
 # unknown id still runs (Pi passes it through as a custom id) but loses
@@ -330,6 +335,10 @@ if ! uv run sources/check_models.py "$PI_AGENT_DIR/models.json" \
   exit 1
 fi
 log "model catalog: $(basename "$PI_AGENT_DIR")/models.json verified for 5 stages"
+if ! check_ollama brief "$DISTILL_PROVIDER" "$SCOUT_PROVIDER" "$PLAN_PROVIDER" "$EXPAND_PROVIDER"; then
+  log "ERROR: aborting before collection because the configured Ollama endpoint is unavailable"
+  exit 1
+fi
 
 # 0b. Ensure Anki is running so AnkiConnect can serve collect_anki.py.
 if ! curl -sf --max-time 2 http://127.0.0.1:8765 -d '{"action":"version","version":6}' >/dev/null 2>&1; then
@@ -680,7 +689,8 @@ if [[ "$lede_drops" -gt 0 && "$dropped_count" -lt "$SLOT_COUNT" ]]; then
   lede_start=$SECONDS
   mkdir -p "$SESSION_DIR/lede"
   lede=""
-  if run_pi_retry .tmp/expand/lede.md "$LOG_DIR/lede.err" lede -- \
+  if check_ollama lede "$LEDE_PROVIDER" \
+     && run_pi_retry .tmp/expand/lede.md "$LOG_DIR/lede.err" lede -- \
      env -u BRAVE_API_KEY pi -p "$(cat prompts/compose_lede.md)" \
         --provider "$LEDE_PROVIDER" --model "$LEDE_MODEL" \
         ${lede_think[@]+"${lede_think[@]}"} \
@@ -917,6 +927,7 @@ elif profile_update_due; then
   {
     uv run sources/check_models.py "$PI_AGENT_DIR/models.json" \
       --require suggest "$SUGGEST_PROVIDER" "$SUGGEST_MODEL" "$SUGGEST_THINKING" \
+    && check_ollama suggest "$SUGGEST_PROVIDER" \
     && uv run sources/build_feedback_digest.py --max-per-section 0 \
          --out .tmp/feedback_suggest.md \
     && uv run sources/build_suggest_input.py --days "$SUGGEST_DAYS" \
