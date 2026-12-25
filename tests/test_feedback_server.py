@@ -12,6 +12,7 @@ end-to-end HTTP pass against a temp out dir.
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import re
 import shutil
@@ -22,7 +23,9 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "sources"))
 
@@ -267,6 +270,124 @@ class TestMarkRoundTrip(unittest.TestCase):
         self.assertEqual(feedback_server.clean_note("\n\n"), "")
 
 
+class TestReviewQueue(unittest.TestCase):
+    """Drive the real handlers over memory streams without opening sockets."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.out = self.root / "out"
+        self.out.mkdir()
+        self.fb = self.out / f"{RUN_ID}.feedback.md"
+        self.fb.write_text(make_feedback_text())
+        self.brief = self.out / f"{RUN_ID}.md"
+        self.brief.write_text(BRIEF_MD)
+        (self.out / f"{RUN_ID}.html").write_text(BRIEF_HTML)
+
+    def request(self, path="/api/rate", **fields):
+        handler = object.__new__(feedback_server.FeedbackHandler)
+        handler.path = path
+        handler.server = SimpleNamespace(out_dir=self.out, allowed_hosts={"localhost"},
+                                         server_address=("localhost", 8377))
+        handler.client_address = ("127.0.0.1", 1234)
+        handler.request_version = "HTTP/1.1"
+        handler.log_request = lambda *args: None
+        handler.wfile = io.BytesIO()
+        if fields:
+            data = json.dumps(dict(run_id=RUN_ID, card=1, **fields)).encode()
+            handler.rfile = io.BytesIO(data)
+            handler.headers = {"Content-Type": "application/json", "Content-Length": str(len(data))}
+            handler.do_POST()
+        else:
+            handler.do_GET()
+        return handler.wfile.getvalue().decode()
+
+    def test_resumes_across_runs(self):
+        self.assertIn("Resume review (3 unrated)", self.request("/"))
+        self.assertIn(f"Location: /brief/{RUN_ID}?card=1", self.request("/next"))
+        later = "2026-01-03-0500"
+        (self.out / f"{later}.feedback.md").write_text(make_feedback_text())
+        for num in range(1, 4):
+            self.assertIn(f"?card={num}", self.request("/next"))
+            feedback_server.set_mark(self.fb, num, "=")
+        self.assertIn("No unrated cards available", self.request("/next"))
+        (self.out / f"{later}.html").write_text(BRIEF_HTML)
+        self.assertIn(f"Location: /brief/{later}?card=1", self.request("/next"))
+
+    def test_old_backlog_does_not_hide_fresh_cards(self):
+        old = "2025-05-01-0500"
+        (self.out / f"{old}.feedback.md").write_text(make_feedback_text())
+        (self.out / f"{old}.html").write_text(BRIEF_HTML)
+        self.assertIn("Older cards (3 unrated)", self.request("/"))
+        self.assertIn("Resume review (3 unrated)", self.request("/"))
+        self.assertIn(f"Location: /brief/{RUN_ID}?card=1", self.request("/next"))
+        self.assertIn(f"Location: /brief/{old}?card=1&older=1", self.request("/next?older=1"))
+
+    def test_saved_independent_of_mark(self):
+        self.assertIn("200 OK", self.request(saved=True))
+        self.assertIn(f"/brief/{RUN_ID}?card=1", self.request("/saved"))
+        self.assertEqual(ingest_feedback.parse_feedback(self.fb.read_text()), [])
+        self.request(mark="+")
+        self.assertIn("First card", self.request("/saved"))
+        text = self.fb.read_text()
+        self.request(saved=False)
+        self.assertIn("No saved cards", self.request("/saved"))
+        self.assertEqual(self.fb.read_text(), text.replace("    saved: yes\n", ""))
+
+    def test_reason_and_times_survive_sweep(self):
+        self.request(mark="=", note="existing")
+        first = parse_feedback_file(self.fb.read_text())[1][0]["first_rated_at"]
+        self.assertIn("200 OK", self.request(reason="too similar"))
+        ledger = self.root / "feedback.jsonl"
+        edited = parse_feedback_file(self.fb.read_text())[1][0]["last_edited_at"]
+        for _ in range(2):
+            rows = ingest_feedback.rows_for_run(RUN_ID, self.fb, self.brief)
+            ingest_feedback.rewrite_ledger(ledger, {RUN_ID}, rows)
+            row = json.loads(ledger.read_text())
+            self.assertEqual(row["first_rated_at"], first)
+            self.assertGreaterEqual(row["last_edited_at"], first)
+            self.assertEqual(row["note"], "too similar. existing")
+            self.assertEqual(row["last_edited_at"], edited)
+        self.request(mark="")
+        self.request(mark="++")
+        entry = parse_feedback_file(self.fb.read_text())[1][0]
+        self.assertNotIn("reason", entry)
+        self.assertEqual(entry["note"], "existing")
+        self.assertEqual(entry["first_rated_at"], first)
+
+    def test_legacy_rating_time_unknown(self):
+        self.fb.write_text("[+] 1  First card\n    note: original\n")
+        self.request(saved=True)
+        row = ingest_feedback.rows_for_run(RUN_ID, self.fb, self.brief)[0]
+        self.assertIsNone(row["first_rated_at"])
+        self.assertIsNone(row["last_edited_at"])
+        self.assertEqual(row["note"], "original")
+
+    def test_bad_partial_updates_rejected(self):
+        for fields in ({"saved": 1}, {"reason": "wrong time"}, {"mark": "=", "reason": "other"}):
+            self.assertIn("400 Bad Request", self.request(**fields))
+        self.assertEqual(self.fb.read_text(), make_feedback_text())
+
+    def test_health_and_aging(self):
+        logs = self.root / "logs" / RUN_ID
+        logs.mkdir(parents=True)
+        (logs / "missing-inputs.txt").write_text("sesh\n")
+        (logs / "collect-anki.err").write_text("# WARN: no Anki signal succeeded. PRIVATE")
+        index = self.request("/")
+        self.assertIn("Missing sessions", index)
+        self.assertIn("Missing Anki", index)
+        self.assertNotIn("PRIVATE", index)
+        for hour in (5, 6):
+            page = feedback_server.index_html([], now=datetime(2026, 1, 2, hour))
+            self.assertEqual("Missing today" in page, hour >= 6)
+        self.assertNotIn('href="/aging"', index)
+        (self.out / "profile").mkdir()
+        (self.out / "profile" / "aging.md").write_text("<script>sample</script>")
+        self.assertIn('href="/aging"', self.request("/"))
+        self.assertIn("&lt;script&gt;sample", self.request("/aging"))
+
+
 class TestHTTP(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -401,7 +522,8 @@ class TestHTTP(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(
             res,
-            {"ok": True, "run_id": RUN_ID, "card": 2, "mark": "++", "note": "web note"},
+            {"ok": True, "run_id": RUN_ID, "card": 2, "mark": "++", "note": "web note",
+             "saved": False, "reason": ""},
         )
         text = (self.dir / f"{RUN_ID}.feedback.md").read_text()
         self.assertEqual(

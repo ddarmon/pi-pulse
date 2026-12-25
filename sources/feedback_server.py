@@ -54,14 +54,15 @@ import re
 import secrets
 import subprocess
 import sys
-import threading
+from datetime import date, datetime, timedelta
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from render_html import MATHJAX, MATHJAX_NONCE_TOKEN, MATHJAX_VENDOR_DIR, verify_mathjax_vendor
-from review_feedback import VALID_MARKS, parse_feedback_file, serialize_feedback
+from ingest_feedback import REASONS
+from review_feedback import VALID_MARKS, apply_rating, parse_feedback_file, set_mark
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_OUT_DIR = REPO_ROOT / "out"
@@ -81,11 +82,6 @@ ALLOWED_NETS = (
     ipaddress.ip_network("100.64.0.0/10"),
     ipaddress.ip_network("fd7a:115c:a1e0::/48"),
 )
-
-# Serializes feedback-file writes; reads happen inside the same critical
-# section so two concurrent taps can't clobber each other's marks.
-_WRITE_LOCK = threading.Lock()
-
 
 # --- pure helpers (unit-testable) --------------------------------------
 
@@ -159,48 +155,52 @@ def origin_allowed(origin: str | None, allowed_hosts: frozenset[str], port: int)
     return hostname in allowed_hosts and origin_port == port
 
 
-def apply_rating(text: str, card: int, mark: str, note: str | None) -> tuple[str, dict]:
-    """Set card's mark (and note, if given) in a feedback file's text.
-
-    Returns (new_text, updated_entry). note=None leaves the existing
-    note untouched; note="" clears it. Raises ValueError on an unknown
-    card number.
-    """
-    header, entries = parse_feedback_file(text)
-    entry = next((e for e in entries if e["num"] == card), None)
-    if entry is None:
-        raise ValueError(f"card {card} not found in feedback file")
-    entry["mark"] = mark
-    if note is not None:
-        entry["note"] = note
-    return serialize_feedback(header, entries), entry
-
-
-def set_mark(path: Path, card: int, mark: str, note: str | None = None) -> dict:
-    """Re-read, mutate, and atomically rewrite a feedback file."""
-    with _WRITE_LOCK:
-        text = path.read_text(errors="replace")
-        new_text, entry = apply_rating(text, card, mark, note)
-        # Same-directory temp file so os.replace is an atomic rename:
-        # a reader (or the ingest sweep) never sees a half-written file.
-        tmp = path.with_suffix(".tmp")
-        tmp.write_text(new_text)
-        os.replace(tmp, path)
-    return entry
+def input_warnings(log_dir: Path) -> list[str]:
+    """Display fixed labels only. Old runs may have only Anki stderr."""
+    try:
+        missing = set((log_dir / "missing-inputs.txt").read_text().split())
+    except OSError:
+        missing = set()
+    labels = {"anki": "Anki", "sesh": "sessions", "obsidian": "notes"}
+    warnings = [f"Missing {name}" for key, name in labels.items() if key in missing]
+    if "anki-sync" in missing:
+        warnings.append("Anki sync failed")
+    if (log_dir / "feedback-check.failed").exists():
+        warnings.append("Index unavailable at delivery")
+    if "anki" not in missing:
+        try:
+            err = (log_dir / "collect-anki.err").read_text(errors="replace").lower()
+        except OSError:
+            err = ""
+        if "no anki signal succeeded" in err or "anki_search.py not found" in err:
+            warnings.append("Missing Anki")
+        elif "warn" in err or "error" in err or "failed" in err:
+            warnings.append("Check Anki")
+    return warnings
 
 
 def discover_runs(out_dir: Path) -> list[dict]:
-    """[{run_id, total, rated}] newest-first from out/*.feedback.md."""
+    """Return run counts, queue entries and input warnings, newest first."""
     runs: list[dict] = []
     for fb in sorted(out_dir.glob("*.feedback.md"), reverse=True):
         if "_backup" in fb.name:
             continue
         run_id = fb.name[: -len(".feedback.md")]
+        if not valid_run_id(run_id):
+            continue
         _, entries = parse_feedback_file(fb.read_text(errors="replace"))
+        available = (out_dir / f"{run_id}.html").is_file()
+        warnings = input_warnings(out_dir.parent / "logs" / run_id)
+        if not available:
+            warnings.append("Missing HTML")
         runs.append(
             {
                 "run_id": run_id,
                 "total": len(entries),
+                "available": available,
+                "warnings": warnings,
+                "pending": [e["num"] for e in entries if not e["mark"] and available],
+                "saved": [e for e in entries if e.get("saved")],
                 "rated": sum(1 for e in entries if e["mark"]),
             }
         )
@@ -313,6 +313,7 @@ def magicdns_aliases(dns_name: str) -> list[str]:
 # --- HTML generation ----------------------------------------------------
 
 INDEX_CSS = """
+pre.aging { white-space:pre-wrap; overflow-wrap:anywhere; }
 :root { --fg:#1a1a1a; --bg:#fafaf7; --muted:#555; --link:#0a58ca;
         --card:#ffffff; --rule:#d8d4cc; --hot:#b45309;
         --prof:#6d28d9; --prof-bg:#f3eefe; }
@@ -341,6 +342,8 @@ a.profile .what { display:flex; justify-content:space-between; gap:1rem; align-i
   font-size:1.05rem; }
 a.profile .counts { color:var(--fg); font-size:0.9rem; white-space:nowrap; }
 a.profile .counts b { color:var(--prof); }
+pre { white-space:pre-wrap; overflow-wrap:anywhere; }
+small, [role=alert] { color:var(--hot); }
 p.empty { color:var(--muted); }
 """.strip()
 
@@ -375,7 +378,65 @@ def _profile_counts(u: dict) -> str:
     return " &middot; ".join(parts)
 
 
-def index_html(runs: list[dict], profile_updates: list[dict] | None = None) -> str:
+def review_queue(runs: list[dict], older: bool = False) -> list[dict]:
+    """Keep an old, unfinished backlog out of the current review queue."""
+    dated = []
+    for run in runs:
+        try:
+            dated.append((date.fromisoformat(run["run_id"][:10]), run))
+        except ValueError:
+            continue
+    if not dated:
+        return []
+    cutoff = max(day for day, _ in dated) - timedelta(days=29)
+    return [run for day, run in dated if (day < cutoff) == older]
+
+
+def next_card(runs: list[dict], older: bool = False) -> str | None:
+    for run in reversed(review_queue(runs, older)):
+        if run["pending"]:
+            url = f'/brief/{run["run_id"]}?card={run["pending"][0]}'
+            return url + ("&older=1" if older else "")
+    return None
+
+
+def list_page(title: str, content: str) -> str:
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{title}</title><style>{INDEX_CSS}</style></head>
+<body><main><a class="run" href="/">All briefs</a>
+<h1>{title}</h1>{content}</main></body></html>"""
+
+
+def saved_page(runs: list[dict]) -> str:
+    links = []
+    for run in runs:
+        for entry in run["saved"]:
+            rid = run["run_id"]
+            title = html.escape(entry["title"])
+            links.append(f'<a class="run" href="/brief/{rid}?card={entry["num"]}">'
+                         f'<span>{title}<br><small>{rid}</small></span></a>')
+    return list_page("Saved for later", "".join(links) or "<p>No saved cards.</p>")
+
+
+def index_html(runs: list[dict], profile_updates: list[dict] | None = None,
+               *, aging=False, now=None) -> str:
+    now = now or datetime.now()
+    links = []
+    if now.hour >= 6 and not any(
+        r["run_id"][:10] == now.date().isoformat() and r.get("available") for r in runs
+    ):
+        links.append('<p role="alert">Missing today’s brief. Expected by 06:00 local time.</p>')
+    pending = sum(len(r.get("pending", [])) for r in review_queue(runs))
+    backlog = sum(len(r.get("pending", [])) for r in review_queue(runs, older=True))
+    saved = sum(len(r.get("saved", [])) for r in runs)
+    if pending:
+        links.append(f'<a class="run unrated" href="/next">Resume review ({pending} unrated)</a>')
+    if backlog:
+        links.append(f'<a class="run" href="/next?older=1">Older cards ({backlog} unrated)</a>')
+    links.append(f'<a class="run" href="/saved">Saved for later ({saved})</a>')
+    if aging:
+        links.append('<a class="run" href="/aging">Review aging interests</a>')
     # (run_id, rank, html): a profile update is written after its run's
     # brief is delivered, so for the same RUN_ID it sorts above the brief.
     rows: list[tuple[str, int, str]] = []
@@ -384,11 +445,12 @@ def index_html(runs: list[dict], profile_updates: list[dict] | None = None) -> s
         unrated = r["total"] - r["rated"]
         cls = "run unrated" if unrated else "run"
         counts = f"{unrated} unrated" if unrated else "all rated"
+        warnings = "".join(f'<br><small>{html.escape(msg)}</small>' for msg in r.get("warnings", []))
         rows.append(
             (
                 r["run_id"],
                 0,
-                f'<a class="{cls}" href="/brief/{rid}"><span>{rid}</span>'
+                f'<a class="{cls}" href="/brief/{rid}"><span>{rid}{warnings}</span>'
                 f'<span class="counts">{r["total"]} cards &middot; {counts}</span></a>',
             )
         )
@@ -419,6 +481,7 @@ def index_html(runs: list[dict], profile_updates: list[dict] | None = None) -> s
 <body>
 <main>
 <h1>pi-pulse feedback</h1>
+{"".join(links)}
 {body}
 </main>
 </body>
@@ -468,10 +531,10 @@ def profile_html(run_id: str, report: dict) -> str:
     if left:
         sections.append("<h2>Needs you</h2>")
         sections.append(
-            "<p>These touch <code>## Avoid</code>, which changes only by hand. "
+            "<p>These proposals require review. Demotions and edits to <code>## Avoid</code> always require a manual change. "
             "To accept one, edit <code>memory/interests.md</code> yourself.</p>"
         )
-        sections.extend(_item_html(p, "item left") for p in left)
+        sections.extend(_item_html(p, "item left", str(p.get("reason") or "")) for p in left)
     if applied:
         sections.append(f"<h2>Applied ({len(applied)})</h2>")
         sections.extend(_item_html(p, "item") for p in applied)
@@ -516,10 +579,13 @@ def profile_html(run_id: str, report: dict) -> str:
 
 
 WIDGET_CSS = """
+h2 { scroll-margin-top:4rem; }
+.pulse-rate [hidden], .pulse-note[hidden] { display:none; }
+.pulse-rate select { max-width:100%; min-height:2.6rem; font-size:1rem; }
 body { padding-top: 3.2rem !important; }
 #pulse-topbar { position:fixed; top:0; left:0; right:0; z-index:1000;
   display:flex; justify-content:space-between; align-items:center;
-  padding:0.5rem 1rem; font-size:0.95rem;
+  padding:0.5rem 0.6rem; gap:0.3rem; font-size:clamp(0.78rem, 3.9vw, 0.95rem);
   background:#eee8db; color:#1a1a1a; border-bottom:1px solid #d8d4cc; }
 #pulse-topbar a { color:#0a58ca; text-decoration:none; padding:0.3rem 0; }
 @media (prefers-color-scheme: dark) {
@@ -561,19 +627,32 @@ WIDGET_JS = """
   var h2s = document.querySelectorAll("h2");
   var n = Math.min(h2s.length, state.entries.length);
 
-  // One factory per card. Every bar built for the same card registers
-  // itself in a shared `instances` list; `syncMarks`/`syncNote` push the
-  // authoritative `entry` state back onto all of them, so rating (or
-  // taking a note) from the top bar instantly updates the bottom bar and
-  // vice versa. `entry` is the single source of truth: clicks mutate it
-  // optimistically, a successful POST confirms it, a failed POST reverts.
+  var pending = 0;
+  var advance = false;
+  // The top and bottom controls share one in-flight edit per card.
   function cardFactory(entry) {
     var instances = [];
-    function syncMarks() {
-      instances.forEach(function (inst) { inst.setOn(entry.mark); });
-    }
-    function syncNote() {
-      instances.forEach(function (inst) { inst.renderNote(); });
+    function update(fields, flash) {
+      function busy(value) {
+        pending += value ? 1 : -1;
+        instances.forEach(function (inst) {
+          inst.controls.forEach(function (c) { c.disabled = value; });
+        });
+      }
+      busy(true);
+      post(Object.assign({run_id: state.run_id, card: entry.num}, fields), function (res) {
+        busy(false);
+        Object.assign(entry, res);
+        instances.forEach(function (inst) { inst.render("note" in fields); });
+        flash("saved");
+        if (advance && !pending) location.assign(next.href);
+      }, function (e) {
+        busy(false);
+        instances.forEach(function (inst) { inst.render(false); });
+        advance = false;
+        next.textContent = "Next unrated";
+        flash("error: " + e.message, true);
+      });
     }
 
     function bar() {
@@ -585,6 +664,7 @@ WIDGET_JS = """
       }
       var status = document.createElement("span");
       status.className = "pulse-status";
+      status.setAttribute("role", "status");
       var timer;
       function flash(msg, isErr) {
         status.textContent = msg;
@@ -597,18 +677,7 @@ WIDGET_JS = """
         b.type = "button";
         b.textContent = mk[1];
         b.addEventListener("click", function () {
-          var prev = entry.mark;
-          entry.mark = mk[0];
-          syncMarks();
-          post({ run_id: state.run_id, card: entry.num, mark: mk[0] }, function (res) {
-            entry.mark = res.mark;
-            syncMarks();
-            flash("saved");
-          }, function (e) {
-            entry.mark = prev;
-            syncMarks();
-            flash("error: " + e.message, true);
-          });
+          update({mark: mk[0]}, flash);
         });
         btns.push([mk[0], b]);
         barEl.appendChild(b);
@@ -625,13 +694,7 @@ WIDGET_JS = """
       save.type = "button";
       save.textContent = "save";
       save.addEventListener("click", function () {
-        post({ run_id: state.run_id, card: entry.num, mark: entry.mark, note: input.value }, function (res) {
-          entry.note = res.note;
-          syncNote();
-          flash("saved");
-        }, function (e) {
-          flash("error: " + e.message, true);
-        });
+        update({note: input.value}, flash);
       });
       noteRow.appendChild(input);
       noteRow.appendChild(save);
@@ -642,17 +705,33 @@ WIDGET_JS = """
         noteRow.hidden = !noteRow.hidden;
         if (!noteRow.hidden) input.focus();
       });
-      function renderNote() {
+      var later = document.createElement("button");
+      later.type = "button";
+      later.addEventListener("click", function () {
+        update({saved: !entry.saved}, flash);
+      });
+      var reason = document.createElement("select");
+      reason.setAttribute("aria-label", "Neutral reason (optional)");
+      reason.add(new Option("Neutral reason (optional)", ""));
+      state.reasons.forEach(function (r) { reason.add(new Option(r, r)); });
+      reason.addEventListener("change", function () {
+        update({reason: reason.value}, flash);
+      });
+      function render(refreshNote) {
+        setOn(entry.mark);
         toggle.textContent = entry.note ? "note \\u2022" : "note";
-        // Don't clobber what the reader is actively typing in this input.
-        if (document.activeElement !== input) input.value = entry.note || "";
+        if (refreshNote) input.value = entry.note || "";
+        later.textContent = entry.saved ? "Remove from saved" : "Save for later";
+        reason.hidden = entry.mark !== "=";
+        reason.value = entry.reason || "";
       }
       barEl.appendChild(toggle);
+      barEl.appendChild(later);
+      barEl.appendChild(reason);
       barEl.appendChild(status);
-
-      instances.push({ setOn: setOn, renderNote: renderNote });
-      setOn(entry.mark);
-      renderNote();
+      var controls = btns.map(function (p) { return p[1]; }).concat([later, reason, save, input]);
+      instances.push({controls: controls, render: render});
+      render(true);
       return { bar: barEl, noteRow: noteRow };
     }
 
@@ -691,8 +770,26 @@ WIDGET_JS = """
   var label = document.createElement("span");
   label.textContent = state.run_id;
   top.appendChild(back);
+  var next = document.createElement("a");
+  next.href = new URLSearchParams(location.search).get("older") === "1" ? "/next?older=1" : "/next";
+  next.textContent = "Next unrated";
+  next.addEventListener("click", function (event) {
+    if (pending) {
+      event.preventDefault();
+      advance = true;
+      next.textContent = "Saving...";
+    }
+  });
+  top.appendChild(next);
   top.appendChild(label);
   document.body.insertBefore(top, document.body.firstChild);
+  var number = Number(new URLSearchParams(location.search).get("card"));
+  var target = state.entries.findIndex(function (entry) { return entry.num === number; });
+  if (target >= 0 && target < n) {
+    h2s[target].tabIndex = -1;
+    h2s[target].focus({preventScroll:true});
+    h2s[target].scrollIntoView();
+  }
 })();
 """.strip()
 
@@ -728,7 +825,7 @@ def activate_mathjax(brief_html: str, nonce: str) -> str:
 
 def inject_widget(brief_html: str, run_id: str, entries: list[dict], nonce: str) -> str:
     """Insert the rating state + widget before </body> (or append)."""
-    state = json.dumps({"run_id": run_id, "entries": entries})
+    state = json.dumps({"run_id": run_id, "entries": entries, "reasons": REASONS})
     # "</" inside the JSON (e.g. a title containing "</script>") would
     # terminate the script element early; escape it per the HTML spec.
     state = state.replace("</", "<\\/")
@@ -849,10 +946,29 @@ class FeedbackHandler(BaseHTTPRequestHandler):
         if not self._client_ok():
             return
         path = urlsplit(self.path).path
-        if path == "/":
+        aging = self.out_dir / PROFILE_DIRNAME / "aging.md"
+        if path == "/aging" and aging.is_file():
+            content = html.escape(aging.read_text(errors="replace"))
+            self._send_html(200, list_page("Review aging interests", f'<pre class="aging">{content}</pre>'), INDEX_CSP)
+        elif path == "/saved":
+            self._send_html(200, saved_page(discover_runs(self.out_dir)), INDEX_CSP)
+        elif path == "/next":
+            older = parse_qs(urlsplit(self.path).query).get("older") == ["1"]
+            target = next_card(discover_runs(self.out_dir), older)
+            if target:
+                self.send_response(303)
+                self.send_header("Location", target)
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+            else:
+                detail = "Older cards" if older else "Last 30 days of briefs"
+                self._send_html(200, list_page("No unrated cards available", f"<p>{detail}</p>"), INDEX_CSP)
+        elif path == "/":
             self._send_html(
                 200,
-                index_html(discover_runs(self.out_dir), discover_profile_updates(self.out_dir)),
+                index_html(discover_runs(self.out_dir), discover_profile_updates(self.out_dir), aging=aging.is_file()),
                 csp=INDEX_CSP,
             )
         elif path.startswith("/profile/"):
@@ -983,7 +1099,16 @@ class FeedbackHandler(BaseHTTPRequestHandler):
             return
 
         mark = data.get("mark")
-        if not isinstance(mark, str) or (mark != "" and mark not in VALID_MARKS):
+        if not {"mark", "note", "saved", "reason"}.intersection(data):
+            self._send_json(400, {"ok": False, "error": "missing update"})
+            return
+        if "saved" in data and not isinstance(data["saved"], bool):
+            self._send_json(400, {"ok": False, "error": "saved must be boolean"})
+            return
+        if "reason" in data and not isinstance(data["reason"], str):
+            self._send_json(400, {"ok": False, "error": "reason must be a string"})
+            return
+        if "mark" in data and (not isinstance(mark, str) or (mark != "" and mark not in VALID_MARKS)):
             self._send_json(400, {"ok": False, "error": f"invalid mark: {mark!r}"})
             return
         card = data.get("card")
@@ -1003,7 +1128,8 @@ class FeedbackHandler(BaseHTTPRequestHandler):
                 return
 
         try:
-            entry = set_mark(fb_path, card, mark, note)
+            entry = set_mark(fb_path, card, mark, note,
+                             reason=data.get("reason"), saved=data.get("saved"))
         except ValueError as exc:
             self._send_json(400, {"ok": False, "error": str(exc)})
             return
@@ -1015,6 +1141,8 @@ class FeedbackHandler(BaseHTTPRequestHandler):
                 "card": entry["num"],
                 "mark": entry["mark"],
                 "note": entry["note"],
+                "reason": entry.get("reason", ""),
+                "saved": entry.get("saved", False),
             },
         )
 

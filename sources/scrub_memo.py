@@ -4,10 +4,24 @@
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 from pathlib import Path
 
 from privacy import redact_text
+
+
+def redact_terms(text: str, path: Path) -> tuple[str, int]:
+    """One case-insensitive literal per nonblank line, longest match first."""
+    try:
+        lines = path.read_text(encoding="utf-8-sig").splitlines()
+    except FileNotFoundError:
+        return text, 0
+    terms = sorted({line.strip() for line in lines if line.strip()}, key=len, reverse=True)
+    if not terms:
+        return text, 0
+    pattern = re.compile("|".join(map(re.escape, terms)), re.IGNORECASE)
+    return pattern.subn("[redacted-term]", text)
 
 
 def main() -> int:
@@ -18,6 +32,9 @@ def main() -> int:
         print(f"ERROR: not a file: {args.input}", file=sys.stderr)
         return 2
     scrubbed, counts = redact_text(args.input.read_text(errors="replace"))
+    scrubbed, n = redact_terms(scrubbed, Path("memory/private_terms.txt"))
+    if n:
+        counts["term"] = n
     sys.stdout.write(scrubbed)
     if scrubbed and not scrubbed.endswith("\n"):
         sys.stdout.write("\n")

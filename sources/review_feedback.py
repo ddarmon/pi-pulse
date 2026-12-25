@@ -32,14 +32,19 @@ keeps everything rated so far.
 from __future__ import annotations
 
 import argparse
+import fcntl
+import os
+import tempfile
+import threading
 import shutil
 import sys
 import textwrap
+from datetime import datetime, timezone
 from pathlib import Path
 
-from ingest_feedback import CARD_HEADING, NOTE_LINE, RATING_LINE, TAG_SUFFIX
+from ingest_feedback import CARD_HEADING, MARKS, REASONS, TAG_SUFFIX, TIME_FIELDS, parse_feedback_file
 
-VALID_MARKS = {"++", "+", "=", "-", "--"}
+VALID_MARKS = set(MARKS)
 KEY_TO_MARK = {"1": "++", "2": "+", "3": "=", "4": "-", "5": "--"}
 MARK_LABEL = {
     "": "unrated (not yet reviewed)",
@@ -54,29 +59,26 @@ MARK_LABEL = {
 # --- parsing / serialization (pure, unit-testable) ---------------------
 
 
-def parse_feedback_file(text: str) -> tuple[list[str], list[dict]]:
-    """Return (header_lines, entries). Entry: {num, mark, title, note}."""
-    lines = text.splitlines()
-    first = next((i for i, ln in enumerate(lines) if RATING_LINE.match(ln)), len(lines))
-    header = lines[:first]
-    entries: list[dict] = []
-    for ln in lines[first:]:
-        rm = RATING_LINE.match(ln)
-        if rm:
-            mark = rm.group("mark").strip()
-            entries.append(
-                {
-                    "num": int(rm.group("num")),
-                    "mark": mark if mark in VALID_MARKS else "",
-                    "title": rm.group("title").strip(),
-                    "note": "",
-                }
-            )
-            continue
-        nm = NOTE_LINE.match(ln)
-        if nm and entries:
-            entries[-1]["note"] = nm.group("note")
-    return header, entries
+def edit_entry(entry: dict, *, mark=None, note=None, reason=None, saved=None) -> None:
+    """Apply only submitted fields. Bookmarking is independent of reviewing."""
+    new_mark = entry["mark"] if mark is None else mark
+    if reason is not None and (reason not in ("", *REASONS) or new_mark != "="):
+        raise ValueError("Reasons require a neutral mark and a supported reason")
+    if saved is not None:
+        entry["saved"] = saved
+    previous = (entry["mark"], entry["note"], entry.get("reason"))
+    entry["mark"] = new_mark
+    if note is not None:
+        entry["note"] = note
+    if entry["mark"] != "=" or reason == "":
+        entry.pop("reason", None)
+    elif reason:
+        entry["reason"] = reason
+    if previous != (entry["mark"], entry["note"], entry.get("reason")):
+        now = datetime.now(timezone.utc).isoformat()
+        if not previous[0] and entry["mark"]:
+            entry.setdefault("first_rated_at", now)
+        entry["last_edited_at"] = now
 
 
 def serialize_feedback(header: list[str], entries: list[dict]) -> str:
@@ -85,7 +87,52 @@ def serialize_feedback(header: list[str], entries: list[dict]) -> str:
         out.append(f"[{e['mark'] or ' '}] {e['num']}  {e['title']}")
         if e["note"]:
             out.append(f"    note: {e['note']}")
+        if e.get("saved"):
+            out.append("    saved: yes")
+        for key in ("reason", *TIME_FIELDS):
+            if e.get(key):
+                out.append(f"    {key}: {e[key]}")
     return "\n".join(out).rstrip("\n") + "\n"
+
+
+def apply_rating(text: str, card: int, mark: str | None, note: str | None, **fields) -> tuple[str, dict]:
+    """Set card's mark (and note, if given) in a feedback file's text.
+
+    Returns (new_text, updated_entry). note=None leaves the existing
+    note untouched; note="" clears it. Raises ValueError on an unknown
+    card number.
+    """
+    header, entries = parse_feedback_file(text)
+    entry = next((e for e in entries if e["num"] == card), None)
+    if entry is None:
+        raise ValueError(f"card {card} not found in feedback file")
+    edit_entry(entry, mark=mark, note=note, **fields)
+    return serialize_feedback(header, entries), entry
+
+
+_WRITE_LOCK = threading.Lock()
+
+
+def set_mark(path: Path, card: int, mark: str | None = None, note: str | None = None, **fields) -> dict:
+    """Merge a single edit with the latest web or terminal changes."""
+    with _WRITE_LOCK:
+        while True:
+            with path.open(errors="replace") as current:
+                fcntl.flock(current, fcntl.LOCK_EX)
+                # Another writer may have replaced the file while we waited.
+                if not os.path.samestat(os.fstat(current.fileno()), path.stat()):
+                    continue
+                text, entry = apply_rating(current.read(), card, mark, note, **fields)
+                tmp = None
+                try:
+                    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as fh:
+                        tmp = Path(fh.name)
+                        fh.write(text)
+                    os.replace(tmp, path)
+                finally:
+                    if tmp:
+                        tmp.unlink(missing_ok=True)
+                return entry
 
 
 def parse_brief_cards(text: str) -> list[dict]:
@@ -194,9 +241,9 @@ def main() -> int:
         if not brief.exists():
             print(f"skip {run_id}: no brief at {brief}", file=sys.stderr)
             continue
-        header, entries = parse_feedback_file(fb.read_text(errors="replace"))
+        _, entries = parse_feedback_file(fb.read_text(errors="replace"))
         cards = parse_brief_cards(brief.read_text(errors="replace"))
-        state[run_id] = {"path": fb, "header": header, "entries": entries, "cards": cards}
+        state[run_id] = {"path": fb, "entries": entries, "cards": cards}
         for ei, e in enumerate(entries):
             if args.include_rated or not e["mark"]:
                 queue.append((run_id, ei))
@@ -209,10 +256,6 @@ def main() -> int:
     if not sys.stdin.isatty():
         print("review_feedback needs an interactive terminal (a TTY).", file=sys.stderr)
         return 1
-
-    def write(run_id: str) -> None:
-        st = state[run_id]
-        st["path"].write_text(serialize_feedback(st["header"], st["entries"]))
 
     i = 0
     rated = 0
@@ -227,18 +270,15 @@ def main() -> int:
 
         ch = getch()
         if ch in KEY_TO_MARK:
-            entry["mark"] = KEY_TO_MARK[ch]
-            write(run_id)
+            entry.update(set_mark(st["path"], entry["num"], mark=KEY_TO_MARK[ch]))
             rated += 1
             i += 1
         elif ch == "u":
-            entry["mark"] = ""
-            write(run_id)
+            entry.update(set_mark(st["path"], entry["num"], mark=""))
             rated += 1
             i += 1
         elif ch == "n":
-            entry["note"] = read_note(entry["note"])
-            write(run_id)
+            entry.update(set_mark(st["path"], entry["num"], note=read_note(entry["note"])))
         elif ch in (">", " ", "\r", "\n", "s"):
             i += 1
         elif ch in ("<", "p"):

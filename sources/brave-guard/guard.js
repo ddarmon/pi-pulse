@@ -4,8 +4,10 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import path from "node:path";
+import { unescape as decodePercent } from "node:querystring";
 import { fileURLToPath } from "node:url";
 
+import { githubSource, githubText } from "./github.js";
 import { extractPdfText, looksLikePdf } from "./pdf.js";
 
 export const MAX_QUERY_CHARS = 256;
@@ -84,6 +86,39 @@ export function logEgress(entry) {
     ...entry,
   };
   fs.appendFileSync(filename, `${JSON.stringify(record)}\n`, { encoding: "utf8", mode: 0o600 });
+}
+
+// Match literal substrings in both the wire representation and decoded
+// forms. Fail before logging the candidate, resolving DNS or opening a socket.
+function rejectPrivateTerms(kind, ...values) {
+  let terms;
+  try {
+    const bytes = fs.readFileSync(path.join(repoRoot(), "memory/private_terms.txt"));
+    terms = new TextDecoder("utf-8", { fatal: true }).decode(bytes)
+      .split(/\r\n?|\n/).map(line => line.trim().toLowerCase()).filter(Boolean);
+  } catch (error) {
+    if (error.code === "ENOENT") return;
+    throw new GuardError("cannot read private terms", "private-terms-error");
+  }
+  if (!terms.length) return;
+  for (let value of values) {
+    if (typeof value !== "string") continue;
+    for (let depth = 0; ; depth += 1) {
+      const lower = value.toLowerCase();
+      const spaced = lower.replace(/\+/g, " ").replace(/\s+/g, " ");
+      if (terms.some(term => lower.includes(term) || spaced.includes(term))) {
+        logEgress({ event: "rejected", kind, error: "private-term" });
+        throw new GuardError("request contains a private term", "private-term");
+      }
+      const decoded = decodePercent(value);
+      if (decoded === value) break;
+      if (depth >= 4) {
+        logEgress({ event: "rejected", kind, error: "excessive-encoding" });
+        throw new GuardError("too many encoding layers", "excessive-encoding");
+      }
+      value = decoded;
+    }
+  }
 }
 
 function ipv4Number(address) {
@@ -301,7 +336,9 @@ export async function guardedGet(rawUrl, options = {}) {
     lookup = dns.lookup,
     open = openResponse,
     truncate = false,
+    readerUrl = null,
   } = options;
+  rejectPrivateTerms(kind, rawUrl, readerUrl, query);
   let requested;
   try {
     requested = validateUrlSyntax(rawUrl);
@@ -336,9 +373,11 @@ export async function guardedGet(rawUrl, options = {}) {
       });
       throw error;
     }
+    rejectPrivateTerms(kind, current.href);
     const attemptId = `${process.pid}-${Date.now()}-${attemptCounter++}`;
     const baseLog = {
       attempt_id: attemptId,
+      ...(readerUrl ? { reader_url: readerUrl } : {}),
       kind,
       method: "GET",
       requested_url: requested.href,
@@ -358,7 +397,9 @@ export async function guardedGet(rawUrl, options = {}) {
       if ([301, 302, 303, 307, 308].includes(status)) {
         const location = response.headers.location;
         response.destroy();
+        if (readerUrl) throw new GuardError("GitHub API redirects refused", "bad-redirect");
         if (!location) throw new GuardError(`redirect ${status} had no Location`, "bad-redirect");
+        rejectPrivateTerms(kind, location);
         logEgress({ event: "result", ...baseLog, status, outcome: "redirect", location });
         if (hop === MAX_REDIRECTS) throw new GuardError("too many redirects", "too-many-redirects");
         current = new URL(location, current);
@@ -477,6 +518,29 @@ export function extractReadable(body, contentType = "text/html") {
 }
 
 export async function fetchPage(rawUrl, options = {}) {
+  const source = githubSource(rawUrl);
+  if (source) {
+    validateUrlSyntax(rawUrl);
+    const result = await guardedGet(source.api, {
+      readerUrl: rawUrl,
+      headers: { "User-Agent": "pi-pulse-fetch/1.0", Accept: "application/vnd.github+json" },
+      maxBytes: Math.min(options.maxBytes || MAX_PAGE_BYTES, MAX_PAGE_BYTES),
+      signal: options.signal,
+      lookup: options.lookup,
+      open: options.open,
+    });
+    let text;
+    try {
+      if (!/^application\/(?:[a-z0-9.+-]+\+)?json(?:;|$)/i.test(result.headers["content-type"])) {
+        throw new Error("expected JSON");
+      }
+      text = githubText(result.body, source);
+    } catch {
+      throw new GuardError("GitHub returned no usable text", "empty-content");
+    }
+    const readable = extractReadable(Buffer.from(text), "text/plain");
+    return `Fetched URL: ${rawUrl}\n\n${readable}\n`;
+  }
   const result = await guardedGet(rawUrl, {
     ...options,
     maxBytes: options.maxBytes || MAX_PAGE_BYTES,
@@ -538,6 +602,7 @@ function validateQuery(query) {
 }
 
 export async function braveSearch(rawQuery, options = {}) {
+  rejectPrivateTerms("search", rawQuery);
   const query = validateQuery(rawQuery);
   const count = boundedInteger(options.count ?? 5, 5, 1, 10);
   const country = /^[A-Za-z]{2}$/.test(options.country || "US") ? String(options.country || "US").toUpperCase() : "US";

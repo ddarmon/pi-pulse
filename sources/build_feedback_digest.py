@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -137,7 +138,7 @@ def _ranked(group: list[dict]) -> list[dict]:
 def render(rows: list[dict], days: int, max_per_section: int = 0) -> str:
     valued = _ranked([r for r in rows if r.get("rating", 0) > 0])
     neutral = _ranked([r for r in rows if r.get("rating") == 0])
-    disliked = _ranked([r for r in rows if r.get("rating", 0) < 0])
+    disliked = _ranked([r for r in rows if r.get("rating", 0) == -1])
     avoid = _ranked([r for r in rows if r.get("rating", 0) == -2])
 
     out = [f"# Recent feedback (last {days} days)", ""]
@@ -170,6 +171,18 @@ def render(rows: list[dict], days: int, max_per_section: int = 0) -> str:
     return "\n".join(out)
 
 
+def census(text: str) -> str:
+    """Count displayed examples and omissions. Each mark belongs to one group."""
+    marks = re.findall(r"^- \[[^\]\n]*\] \((\+\+?|-{1,2}|=)\) ", text, re.M)
+    omitted = sum(map(int, re.findall(r"^- \(\.\.\. and (\d+) more not shown\)$", text, re.M)))
+    total = omitted + len(marks)
+    if not total:
+        return "empty"
+    return (f"{total} {'rating' if total == 1 else 'ratings'}, {len(marks)} shown, {omitted} omitted "
+            f"({marks.count('+') + marks.count('++')} valued / {marks.count('=')} neutral / "
+            f"{marks.count('-')} not-valued / {marks.count('--')} avoid shown)")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=14)
@@ -181,7 +194,11 @@ def main() -> int:
         default=0,
         help="Cap each rating section to its top N rows (0 = unlimited).",
     )
+    ap.add_argument("--census", type=Path, help="Summarize an existing digest and exit.")
     args = ap.parse_args()
+    if args.census:
+        print(census(args.census.read_text()))
+        return 0
 
     cutoff = date.today() - timedelta(days=args.days)
     rows = load_rows(args.ledger, cutoff)

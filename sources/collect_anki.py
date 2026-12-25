@@ -55,8 +55,12 @@ def query(script: Path, q: str, limit: int) -> dict | None:
                 "--json",
             ],
             text=True,
+            timeout=30,
             stderr=subprocess.PIPE,
         )
+    except subprocess.TimeoutExpired:
+        print(f"# WARN: Anki timed out for '{q}'", file=sys.stderr)
+        return None
     except subprocess.CalledProcessError as exc:
         print(
             f"# WARN: anki_search.py failed for '{q}': {exc.stderr.strip()}",
@@ -64,7 +68,11 @@ def query(script: Path, q: str, limit: int) -> dict | None:
         )
         return None
     try:
-        return json.loads(raw)
+        data = json.loads(raw)
+        if not isinstance(data, dict) or not isinstance(data.get("notes"), list) or data.get("error"):
+            print(f"# WARN: invalid Anki response for '{q}'", file=sys.stderr)
+            return None
+        return data
     except json.JSONDecodeError as exc:
         print(f"# WARN: anki_search.py returned non-JSON: {exc}", file=sys.stderr)
         return None

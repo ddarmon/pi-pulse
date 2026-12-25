@@ -8,6 +8,7 @@ memory/interests-history/
 memory/seen_urls.jsonl
 memory/unfetchable_urls.jsonl
 memory/feedback.jsonl
+memory/private_terms.txt
 .env
 __pycache__/
 *.pyc
