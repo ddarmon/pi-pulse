@@ -228,6 +228,18 @@ test("broker reads its API key directly from a dotenv file", () => {
     const envPath = path.join(directory, ".env");
     fs.writeFileSync(envPath, 'BRAVE_API_KEY="brv-test-value"\n');
     assert.equal(readEnvValue("BRAVE_API_KEY", envPath), "brv-test-value");
+    for (const [line, expected] of [
+      ["KEY= # moved", ""],
+      ['KEY="" # moved', ""],
+      ["KEY='' # moved", ""],
+      ['KEY="a # b" # note', "a # b"],
+      ["KEY='a # b'", "a # b"],
+      ["KEY=abc # note", "abc"],
+      ["KEY=abc#def", "abc#def"],
+    ]) {
+      fs.writeFileSync(envPath, line + "\n");
+      assert.equal(readEnvValue("KEY", envPath), expected, line);
+    }
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }

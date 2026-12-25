@@ -36,7 +36,9 @@ export function repoRoot() {
 }
 
 function unquoteEnvValue(raw) {
-  const value = raw.trim();
+  // Drop a comment after a quoted or empty value, so that an entry such as
+  // `KEY= # moved` counts as unset.
+  const value = raw.trim().replace(/^("(?:[^"\\]|\\.)*"|'[^']*')\s+#.*$|^#.*$/, "$1");
   if (value.length >= 2 && value[0] === "'" && value.at(-1) === "'") {
     return value.slice(1, -1);
   }
