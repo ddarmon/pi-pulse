@@ -15,14 +15,15 @@ Each morning the pipeline:
 3.  **Scouts** primary sources through an in-repo broker exposing only
     bounded, logged `search` and `fetch` tools; private network targets are
     refused.
-4.  **Plans** the day's brief in a second sealed Pi call, committing every
-    card to a URL from the scout sheet.
+4.  **Plans** the day's brief in a second sealed Pi call, selecting signal
+    IDs. The splitter resolves the matching titles and URLs in code.
 5.  **Expands** each planned topic into a 250--400 word mini-essay after the
     committed URL is fetched deterministically; expand itself has no tools.
     PDF sources (lecture notes, preprints, working papers) have their text
     extracted with Node's builtin `zlib`. If a fetch fails, the card falls
-    back to search snippets and the run reports it in
-    `logs/<RUN_ID>/grounding.md`.
+    back to a short lead if the snippets support it. Code verifies the
+    rendered link, applies the planned tag and labels each card with its
+    evidence. See `logs/<RUN_ID>/grounding.md` for the breakdown.
 6.  **Delivers** sanitized HTML and Markdown to `out/YYYY-MM-DD-HHMM.*`
     and, if configured, to
     a separate delivery directory (e.g. your Obsidian vault).
@@ -186,6 +187,22 @@ Then open `http://<machine-tailnet-name>:8377/` from any device on
 your tailnet (MagicDNS). Ratings you enter steer the next morning's
 plan stage via the feedback digest; no manual ingest needed.
 
+Use **Resume review** (`/next`) to open the oldest unrated card in the
+30 days ending with the latest brief. **Next unrated** continues across
+briefs in the same queue. **Older cards** (`/next?older=1`) keeps the
+earlier backlog separate. A neutral mark can include
+an optional reason. **Save for later** adds a bookmark to `/saved`
+independently of the rating. The web and terminal reviewers update one
+card at a time in `out/*.feedback.md`. They record the first rating and
+latest edit. Old marks and hand edits can have unknown times. Only the
+HTML, Markdown brief and assets go to the delivery directory. Bring any
+edits from old mirrored feedback files into `out/` by hand before ingest.
+
+The index flags missing inputs, a missing brief by 06:00 local time and
+a failed index check at delivery. Set `PI_PULSE_FEEDBACK_HOST` to enable
+the check. The check uses a local or Tailscale IP with a 15-second limit.
+Its log is `logs/<RUN_ID>/feedback-check.log`.
+
 The native wrapper is required because macOS TCC does not reliably
 attribute access to `Desktop`, `Documents`, or `Downloads` when a bare
 bash/Python LaunchAgent starts after reboot. The wrapper gives the job a
@@ -195,13 +212,46 @@ subsequent runs. Use `--rebuild-app` only when changing the native
 wrapper itself, because rebuilding may require granting folder access
 again.
 
+## Discovery and source quality
+
+- Scout receives active source exclusions. The filter interprets legacy
+  failure rows in place without rewriting them. URL cooldowns in days are
+  1 for transport errors, 7 for extraction failures or insufficient evidence,
+  and 14 for access denials. Planning errors have no cooldown. A host block
+  requires at least two denied targets across at least two runs within
+  14 days. DOI resolvers are exempt. Run
+  `python3 sources/filter_signals.py --recent-unavailable` to inspect.
+- The broker reads supported public GitHub pages through bounded anonymous
+  API requests. The reader keeps the original link. For names or internal
+  terms to keep out of search, add one case-insensitive literal per line
+  to the local, ignored `memory/private_terms.txt`. This supplements
+  automatic marker checks. It cannot identify every private fact.
+- By default `PI_PULSE_SCOUT_FEEDBACK=pilot` assigns each of 30 calendar
+  dates a reproducible 50% chance of reserving one existing interest for
+  a new angle on a previously valued title. There is no increase in the
+  search budget. Rating notes stay out of scout. The pilot runs from its
+  first recorded assignment and then stops. The start date persists in
+  `logs/*/scout-feedback.json`. Removing all those files resets the pilot.
+  Use `off` to disable or `on` to always request it when a seed is available.
+- Run `python3 sources/review_outcomes.py --age-days 7` for a read-only
+  Markdown comparison. Keep the pilot logs through the last rating window.
+  Unknown timing and pending reviews have separate counts. Query attribution
+  comes from scout. A displaced interest is recorded only when reported.
+- The multi-host collector batches exports for the recognized virtualenv
+  install of sesh 0.27.0. Other versions use the CLI. Its private excerpt
+  cache lives under `.tmp/sesh-cache`. See `logs/<RUN_ID>/collect-sesh.err`
+  for timing, cache hits and duplicate sources. Use the collector's
+  `--cli-only` flag to compare results.
+
 ## Tuning
 
 -   Edit `memory/interests.md` -- it feeds every run. Or run
     `./scripts/interview.sh` for a guided refresh. Once a week the run
     also updates it on its own from your recent memos and ratings,
-    except the `## Avoid` section; each change shows up as a "Profile
-    updated" entry on the feedback server's index.
+    with dated evidence required. The index shows changes, proposed
+    demotions and edits held for review. Avoid remains manual.
+    `/aging` shows how long wording has persisted in saved snapshots.
+    The report does not measure time since the last activity.
 -   Card mix: set `PI_PULSE_CARDS_TRACKED`, `PI_PULSE_CARDS_ADJACENT`,
     `PI_PULSE_CARDS_BRIDGE` in `.env`. Defaults: 5 / 2 / 1 = 8 cards.
 -   Card shape and structure: `prompts/compose_expand.md` (word budget,
@@ -217,9 +267,15 @@ again.
 -   **Empty Anki section.** Anki desktop must be running with
     AnkiConnect. The pipeline writes a warning to `logs/stderr.log` and
     continues.
--   **Ollama not reachable.** `pulse.sh` falls back to `ollama serve` in
-    the background, but on a cold boot the first `pi` call may time out.
-    Re-run.
+-   **Ollama not reachable.** Start the configured Ollama service or
+    proxy before running Pulse. Pulse leaves the service running. It
+    requests `/models` under `PI_PULSE_OLLAMA_BASE_URL` for up to 30
+    seconds, with a three-second limit per request. A valid model list
+    confirms that the endpoint responds. It does not check cloud sign-in
+    or run a model. See `logs/<RUN_ID>/ollama.log` for each attempt.
+    A failed daily check stops the run before collection. Optional
+    introduction rewrites and weekly updates check availability only
+    when needed and can fail without blocking delivery.
 -   **Web search returns nothing.** Confirm `BRAVE_API_KEY` is in the
     Keychain or `.env`, and that no old value in `.env` is overriding the
     Keychain, then inspect `logs/<RUN_ID>/egress.log` and `scout.err`.

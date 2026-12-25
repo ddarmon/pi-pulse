@@ -245,6 +245,130 @@ test("broker reads its API key directly from a dotenv file", () => {
   }
 });
 
+test("GitHub uses one pinned public API request and preserves the reader URL", async () => {
+  const previous = process.env.PI_PULSE_EGRESS_LOG;
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pulse-github-"));
+  const log = path.join(directory, "egress.log");
+  process.env.PI_PULSE_EGRESS_LOG = log;
+  try {
+    const prose = "Repository change and measurements. ".repeat(10);
+    const lookup = async () => [{ address: "93.184.216.34", family: 4 }];
+    for (const [path, endpoint, file] of [
+      ["/issues/6325", "/issues/6325"],
+      ["/pull/7", "/pulls/7"],
+      ["/releases/tag/v1.2", "/releases/tags/v1.2"],
+      ["", "/readme", true],
+      ["/blob/main/docs/README.md", "/contents/docs/README.md?ref=main", true],
+    ]) {
+      const reader = "https://github.com/org/repo" + path;
+      const target = "https://api.github.com/repos/org/repo" + endpoint;
+      const open = async (url, addresses, headers) => {
+        assert.equal(url.href, target);
+        assert.equal(addresses[0].address, "93.184.216.34");
+        assert.deepEqual(Object.keys(headers).sort(), ["Accept", "User-Agent"]);
+        const payload = file
+          ? { type: "file", encoding: "base64", content: Buffer.from(prose).toString("base64") }
+          : { title: "Report", body: prose, user: { login: "omit_me" } };
+        const response = Readable.from([Buffer.from(JSON.stringify(payload))]);
+        response.statusCode = 200;
+        response.headers = { "content-type": "application/json; charset=utf-8" };
+        return response;
+      };
+      const output = await fetchPage(reader, { lookup, open });
+      assert.ok(output.startsWith("Fetched URL: " + reader + "\n"));
+      assert.match(output, /change and measurements/);
+      assert.doesNotMatch(output, /omit_me|api.github.com/);
+      const lines = fs.readFileSync(log, "utf8").trim().split("\n").map(JSON.parse);
+      const events = lines.filter(row => row.reader_url === reader);
+      assert.deepEqual(events.map(row => row.event), ["attempt", "result"]);
+      assert.ok(events.every(row => row.requested_url === target && row.url === target));
+    }
+  } finally {
+    if (previous === undefined) delete process.env.PI_PULSE_EGRESS_LOG;
+    else process.env.PI_PULSE_EGRESS_LOG = previous;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("GitHub cannot redirect, bypass DNS or exceed the byte limit", async () => {
+  const reader = "https://github.com/org/repo/issues/1";
+  const lookup = async () => [{ address: "93.184.216.34", family: 4 }];
+  let opens = 0;
+  const open = async () => {
+    const response = Readable.from([Buffer.from("x".repeat(100))]);
+    response.statusCode = ++opens === 1 ? 302 : 200;
+    response.headers = { location: "https://example.com/", "content-type": "application/json" };
+    return response;
+  };
+  await assert.rejects(fetchPage(reader, { open, lookup }), /redirects refused/);
+  await assert.rejects(fetchPage(reader, { open, lookup, maxBytes: 10 }), /exceeds/);
+  await assert.rejects(fetchPage(reader, {
+    open, lookup: async () => [{ address: "127.0.0.1", family: 4 }],
+  }), /non-public/);
+  assert.equal(opens, 2);
+});
+
+test("private terms stop queries, URLs and redirect targets before DNS without logging the term", async () => {
+  const saved = { REPO_ROOT: process.env.REPO_ROOT, PI_PULSE_EGRESS_LOG: process.env.PI_PULSE_EGRESS_LOG };
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pulse-terms-"));
+  try {
+    process.env.REPO_ROOT = directory;
+    process.env.PI_PULSE_EGRESS_LOG = path.join(directory, "egress.log");
+    fs.mkdirSync(path.join(directory, "memory"));
+    fs.writeFileSync(path.join(directory, "memory/private_terms.txt"), "\n Synthetic.Term \nFake Token\n");
+    let lookups = 0;
+    const lookup = async () => {
+      lookups += 1;
+      return [{ address: "93.184.216.34", family: 4 }];
+    };
+    const open = async () => {
+      const response = Readable.from([]);
+      response.statusCode = 302;
+      response.headers = { location: "/x?value=Fake+Token" };
+      return response;
+    };
+    const blocked = { code: "private-term" };
+    await assert.rejects(braveSearch("test SYNTHETIC.term", { lookup }), blocked);
+    await assert.rejects(braveSearch("test fake    token", { lookup }), blocked);
+    for (const url of [
+      "https://example.com/x?value=fake%2520token",
+      "https://SYNTHETIC.term/",
+      "https://github.com/org/synthetic.term/issues/1",
+    ]) {
+      await assert.rejects(fetchPage(url, { lookup, open }), blocked);
+    }
+    assert.equal(lookups, 0);
+    await assert.rejects(fetchPage("https://example.com/syntheticXterm", { lookup, open }), blocked);
+    assert.equal(lookups, 1);
+    const log = fs.readFileSync(process.env.PI_PULSE_EGRESS_LOG, "utf8");
+    assert.match(log, /private-term/);
+    assert.doesNotMatch(log, /fake|synthetic\.term/i);
+  } finally {
+    for (const [key, value] of Object.entries(saved)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test("GitHub mapping refuses ambiguous components, credentials and off-site lookalikes", async () => {
+  const { githubSource } = await import("../sources/brave-guard/github.js");
+  for (const url of [
+    "https://github.com.attacker.example/org/repo",
+    "https://github.com@attacker.example/org/repo",
+    "https://github.com/org/repo/blob/main/../private",
+    "https://github.com/org/repo/blob/main/%2e%2e/private",
+    "https://github.com/org/repo/blob/main/path?ref=other",
+    "https://github.com/org/repo/issues/1#more",
+    "https://github.com/org/repo/issues/1%2fmore",
+    "https://github.com/org/repo/issues/1/other",
+    "https://github.com/org/repo/releases/tag/../bad",
+    "https://github.com/org/repo/pull/7\\more",
+    "https://github.com/topics/example",
+  ]) assert.equal(githubSource(url), null, url);
+});
+
 test("broker reads its API key from the macOS Keychain", { skip: process.platform !== "darwin" }, () => {
   let call;
   const value = readKeychainValue("BRAVE_API_KEY", (...args) => {

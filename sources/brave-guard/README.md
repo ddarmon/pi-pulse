@@ -36,3 +36,11 @@ and math glyphs come out garbled, as they do in any text extractor.
 `package-lock.json` intentionally has no third-party packages. The continuous
 audit records a SHA-256 over this directory together with the Git commit and Pi
 version, so broker changes are visible in each run's provenance report.
+
+The optional `memory/private_terms.txt` blocks literal terms in searches
+and URLs before lookup. Canonical GitHub issue, pull request, release tag,
+repository and file links use the public REST API with the same network
+checks and no redirects. `github.js` handles single-component refs. Keep
+the independent mapping in `audit_egress.py` in sync. The log preserves
+both URLs and the brief cites the GitHub page. API responses must fit the
+byte limit in full. No token is sent to GitHub.

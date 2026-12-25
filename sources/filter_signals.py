@@ -2,10 +2,8 @@
 """Deterministically filter scout's signal sheet against the URL ledgers.
 
 Reads the raw signal sheet (scout's stdout, `.tmp/signals_raw.md`),
-drops every signal whose normalized URL is already in
-`memory/seen_urls.jsonl` (surfaced in a past brief) or
-`memory/unfetchable_urls.jsonl` (committed to a past card but the
-expand fetch failed), dedupes repeated URLs within the sheet, and
+drops signals already surfaced in `memory/seen_urls.jsonl` or still
+within a cooldown from `memory/unfetchable_urls.jsonl`, dedupes repeated URLs within the sheet, and
 writes the surviving sheet to stdout in the same shape.
 
 This moves the "not already seen" gate out of the scout prompt and
@@ -15,13 +13,9 @@ normalized URLs is enforced here, where it is exact. URL
 normalization is shared with append_seen.py so both sides of the
 ledger agree.
 
-A host that has refused us on several distinct URLs is blocked whole.
-Publisher-wide blocks (an MDPI paper 403'd three times across two
-papers and an alias in one fortnight) are a property of the source, not
-of the URL, so a per-URL ledger never learns them: each new paper looks
-unseen, gets planned, and degrades to a snippet again. The threshold is
-distinct failed URLs on one host, so a single transient failure never
-bans a publisher.
+Only repeated broker-confirmed denials on distinct URLs across runs
+can block a host. All failure cooldowns expire. --recent-unavailable
+shows the active exclusions to scout, with a cap on individual URLs.
 
 A signal whose URL is a review or reader page wrapping one arXiv paper
 (`pith.science/paper/<id>`, `alphaxiv.org/abs/<id>`) is rewritten to
@@ -45,12 +39,15 @@ import argparse
 import json
 import re
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
+from datetime import date
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import unquote, unquote_plus, urlsplit
 
 from append_seen import normalize
 from privacy import find_private_markers
+from scrub_memo import redact_terms
+from source_failures import COOLDOWN_DAYS, classify
 from url_policy import UrlPolicyError, validate_public_url
 
 SIGNAL_RE = re.compile(r"^## Signal\s+(\S+)\s*$")
@@ -87,8 +84,8 @@ def load_ledger(path: Path) -> set[str]:
             entry = json.loads(line)
         except json.JSONDecodeError:
             continue
-        url = entry.get("url")
-        if url:
+        url = entry.get("url") if isinstance(entry, dict) else None
+        if isinstance(url, str) and url:
             try:
                 validate_public_url(url)
             except UrlPolicyError:
@@ -110,32 +107,48 @@ def host_key(value: str) -> str:
     return host[4:] if host.startswith("www.") else host
 
 
-def load_failed_hosts(path: Path, threshold: int) -> set[str]:
-    """Hosts with `threshold` or more distinct failed URLs in the ledger.
-
-    Prefers each row's recorded `host` -- the host the fetch actually
-    died at, which for a redirecting alias is not the URL's own host.
-    """
-    if threshold <= 0 or not path.is_file():
-        return set()
-    per_host: dict[str, set[str]] = defaultdict(set)
+def active_failures(path: Path, threshold: int, today: date) -> tuple[dict[str, date], set[str]]:
+    """Read old and new rows. Count redirect aliases to one destination once."""
+    urls: dict[str, date] = {}
+    denied: dict[str, set[str]] = defaultdict(set)
+    runs: dict[str, set[str]] = defaultdict(set)
+    if not path.is_file():
+        return urls, set()
     for line in path.read_text(errors="replace").splitlines():
-        line = line.strip()
-        if not line:
-            continue
         try:
             entry = json.loads(line)
-        except json.JSONDecodeError:
+            if not isinstance(entry, dict):
+                continue
+            observed = date.fromisoformat(entry["date"])
+            category = entry.get("category") or classify(str(entry.get("reason")), legacy=True)
+            if not 0 <= (today - observed).days < COOLDOWN_DAYS[category]:
+                continue
+            url = entry["url"]
+            if not isinstance(url, str) or find_private_markers(url) or find_private_markers(unquote(url)):
+                continue
+            validate_public_url(url)
+            url = normalize(url)
+            urls[url] = max(observed, urls.get(url, observed))
+            if category != "access-denied" or threshold <= 0:
+                continue
+            target = entry.get("failed_url") or url
+            if not isinstance(target, str):
+                continue
+            validate_public_url(target)
+            host = host_key(str(entry.get("host") or urlsplit(target).hostname or ""))
+            if not host or host in NEVER_BLOCK_HOSTS or find_private_markers(host):
+                continue
+            if not re.fullmatch(r"[a-z0-9.-]+", host):
+                continue
+            validate_public_url(f"https://{host}")
+            denied[host].add(normalize(target.partition("?")[0]))
+            runs[host].add(str(entry.get("run_id") or observed))
+        except (KeyError, TypeError, ValueError):
             continue
-        if not isinstance(entry, dict):
-            continue
-        url = entry.get("url")
-        if not url:
-            continue
-        host = host_key(str(entry.get("host") or "")) or host_key(str(url))
-        if host and host not in NEVER_BLOCK_HOSTS:
-            per_host[host].add(normalize(str(url)))
-    return {host for host, urls in per_host.items() if len(urls) >= threshold}
+    return urls, {
+        host for host, targets in denied.items()
+        if len(targets) >= max(2, threshold) and len(runs[host]) >= 2
+    }
 
 
 def split_sheet(text: str) -> tuple[list[str], list[tuple[str, list[str]]]]:
@@ -164,11 +177,9 @@ def split_sheet(text: str) -> tuple[list[str], list[tuple[str, list[str]]]]:
 
 
 def block_url(lines: list[str]) -> str | None:
-    for line in lines:
-        m = URL_RE.match(line)
-        if m:
-            return m.group(1)
-    return None
+    fields = [line for line in lines if re.match(r"^\s*-\s*url:", line)]
+    match = URL_RE.match(fields[0]) if len(fields) == 1 else None
+    return match.group(1) if match else None
 
 
 def arxiv_unwrap(url: str) -> str | None:
@@ -193,7 +204,7 @@ def replace_url(lines: list[str], url: str) -> list[str]:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("signals", type=Path, help="Raw signal sheet (.tmp/signals_raw.md)")
+    ap.add_argument("signals", nargs="?", type=Path, help="Raw signal sheet (.tmp/signals_raw.md)")
     ap.add_argument(
         "--seen",
         type=Path,
@@ -210,14 +221,26 @@ def main() -> int:
         "--host-block-threshold",
         type=int,
         default=DEFAULT_HOST_BLOCK_THRESHOLD,
-        help="Block a host after this many distinct failed URLs "
+        help="Block after distinct denied URLs in at least two runs (minimum 2) "
         f"(default: {DEFAULT_HOST_BLOCK_THRESHOLD}; 0 disables host blocking)",
     )
+    ap.add_argument("--as-of", type=date.fromisoformat, default=date.today())
+    ap.add_argument("--recent-unavailable", action="store_true")
     args = ap.parse_args()
+    unfetchable, blocked_hosts = active_failures(
+        args.unfetchable, args.host_block_threshold, args.as_of
+    )
+    if args.recent_unavailable:
+        print("# Temporarily unavailable sources")
+        for host in sorted(blocked_hosts):
+            print(f"- Host: {host}")
+        for url in sorted(unfetchable, key=unfetchable.get, reverse=True)[:40]:
+            print(f"- URL: {url}")
+        return 0
+    if args.signals is None:
+        ap.error("signals is required unless --recent-unavailable is given")
 
     seen = load_ledger(args.seen)
-    unfetchable = load_ledger(args.unfetchable)
-    blocked_hosts = load_failed_hosts(args.unfetchable, args.host_block_threshold)
 
     text = args.signals.read_text(errors="replace")
     header, blocks = split_sheet(text)
@@ -225,17 +248,25 @@ def main() -> int:
     kept: list[list[str]] = []
     in_sheet: set[str] = set()
     drops = 0
+    counts = Counter(key for key, _ in blocks)
     for signal_id, lines in blocks:
+        if counts[signal_id] > 1 or not re.fullmatch(r"S[0-9]+", signal_id):
+            drops += 1
+            print("FILTERED reason=invalid-or-duplicate-signal-id", file=sys.stderr)
+            continue
         raw_url = block_url(lines)
         reason = None
         if raw_url is None:
             reason = "missing-url"
             url = ""
         else:
-            private_markers = find_private_markers(raw_url)
+            decoded = unquote_plus(raw_url)
+            private_markers = set(find_private_markers(raw_url)) | set(find_private_markers(decoded))
+            if redact_terms(raw_url + "\n" + decoded, Path("memory/private_terms.txt"))[1]:
+                private_markers.add("private-term")
             if private_markers:
                 url = ""
-                reason = f"private-url:{','.join(private_markers)}"
+                reason = f"private-url:{','.join(sorted(private_markers))}"
             else:
                 try:
                     validate_public_url(raw_url)

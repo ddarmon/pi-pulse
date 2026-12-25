@@ -64,6 +64,8 @@ def command_version(command: list[str], fallback: str = "unknown") -> str:
         proc = subprocess.run(command, capture_output=True, text=True, timeout=10, check=False)
     except (OSError, subprocess.SubprocessError):
         return fallback
+    if proc.returncode != 0:
+        return fallback
     lines = [line.strip() for line in (proc.stdout + "\n" + proc.stderr).splitlines() if line.strip()]
     return next((line for line in lines if "warning" not in line.lower()), fallback)[:200]
 
@@ -192,6 +194,43 @@ def audit_private_text(
         violations.append(f"{label} contains a suspicious long encoded token")
 
 
+def github_api_url(reader: str) -> str | None:
+    """Independently reproduce the broker's GitHub allowlist (github.js)."""
+    prefix = "https://github.com/"
+    if not isinstance(reader, str) or not reader.startswith(prefix):
+        return None
+    parts = reader[len(prefix):].removesuffix("/").split("/")
+    if len(parts) < 2 or not re.fullmatch(r"[a-zA-Z0-9-]+", parts[0]):
+        return None
+    if any(not re.fullmatch(r"[A-Za-z0-9_.-]+", p) or p in (".", "..") for p in parts):
+        return None
+    owner, repo, *path = parts
+    if owner.lower() in {"topics", "orgs", "users", "sponsors", "features", "collections",
+                         "marketplace", "explore", "settings", "search", "advisories"}:
+        return None
+    base = f"https://api.github.com/repos/{owner}/{repo}"
+    if not path:
+        return base + "/readme"
+    if len(path) == 2 and path[0] in ("issues", "pull") and re.fullmatch("[1-9][0-9]*", path[1]):
+        route = "issues" if path[0] == "issues" else "pulls"
+        return f"{base}/{route}/{path[1]}"
+    if len(path) == 3 and path[:2] == ["releases", "tag"]:
+        return f"{base}/releases/tags/{path[2]}"
+    if len(path) >= 3 and path[0] == "blob" and len(path[1]) <= 508:
+        return f"{base}/contents/{'/'.join(path[2:])}?ref={path[1]}"
+    return None
+
+
+def working_tree_dirty() -> bool | None:
+    try:
+        result = subprocess.run(
+            ["git", "status", "--porcelain"], capture_output=True, timeout=10, check=True
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return bool(result.stdout)
+
+
 def audit_entries(entries: list[dict], manifest: dict[str, str]) -> list[str]:
     violations: list[str] = []
     expand_initial: dict[str, list[dict]] = {}
@@ -213,7 +252,19 @@ def audit_entries(entries: list[dict], manifest: dict[str, str]) -> list[str]:
             ):
                 violations.append(f"egress line {line} query exceeds {MAX_SEARCH_QUERY_CHARS} chars")
             audit_private_text(f"egress line {line} query", query, violations)
-        for key in ("requested_url", "url"):
+        slot = str(item.get("slot") or "")
+        if "reader_url" in item:
+            reader = item["reader_url"]
+            expected = github_api_url(reader)
+            if (not expected or kind != "fetch" or item.get("method") != "GET"
+                    or item.get("redirect_hop") != 0 or item.get("host") != "api.github.com"
+                    or item.get("requested_url") != expected or item.get("url") != expected
+                    or (stage == "expand" and manifest.get(slot) != reader)):
+                violations.append(f"egress line {line} has an invalid GitHub mapping")
+        elif stage == "expand" and kind == "fetch" and github_api_url(manifest.get(slot, "")):
+            if item.get("event") != "rejected":
+                violations.append(f"egress line {line} lacks the GitHub mapping")
+        for key in ("reader_url", "requested_url", "url"):
             raw_url = item.get(key)
             if not isinstance(raw_url, str) or not raw_url:
                 continue
@@ -254,12 +305,14 @@ def audit_entries(entries: list[dict], manifest: dict[str, str]) -> list[str]:
             continue
         committed_host = (urlsplit(committed).hostname or "").rstrip(".").lower()
         for attempt in attempts:
+            if "reader_url" in attempt:
+                continue  # Both URLs and the exact manifest binding were verified above.
             attempted_host = str(attempt.get("host") or "").rstrip(".").lower()
             if attempted_host != committed_host:
                 violations.append(
                     f"expand slot {slot} fetched host {attempted_host!r}, expected {committed_host!r}"
                 )
-    unknown_slots = sorted(slot for slot in expand_initial if slot and slot not in manifest)
+    unknown_slots = sorted(slot for slot in expand_initial if slot not in manifest)
     for slot in unknown_slots:
         violations.append(f"expand egress references slot {slot} absent from manifest")
     return violations
@@ -373,6 +426,8 @@ def render_report(
     violations: list[str],
 ) -> str:
     commit = command_version(["git", "rev-parse", "HEAD"])
+    dirty = working_tree_dirty()
+    sesh_version = command_version(["sesh", "--version"])
     pi_version = command_version(["pi", "--version"])
     broker_files = sorted(Path("sources/brave-guard").glob("*.*"))
     broker_hash = hashlib.sha256(
@@ -387,6 +442,9 @@ def render_report(
         "",
         f"- status: **{'FAIL' if violations else 'PASS'}**",
         f"- commit: `{commit}`",
+        f"- working tree dirty: `{str(dirty).lower() if dirty is not None else 'unknown'}`",
+        f"- pulse.sh SHA-256: `{sha256_file(Path('pulse.sh'))}`",
+        f"- sesh: `{sesh_version}`",
         f"- pi: `{pi_version}`",
         f"- guarded broker SHA-256: `{broker_hash}`",
         f"- network attempts: {attempts} (rejected before network: {rejected})",
@@ -415,7 +473,7 @@ def render_report(
                 "- PASS: sealed stages made zero tool calls.",
                 "- PASS: every recorded Pi invocation used its expected capability flags.",
                 "- PASS: scout used only the guarded `search`/`fetch` tools.",
-                "- PASS: every expand fetch began at its manifest-committed host.",
+                "- PASS: every expand fetch began at its committed host or verified GitHub API URL.",
                 "- PASS: query/URL caps and private-marker checks passed.",
             ]
         )

@@ -2,7 +2,7 @@ You are planning today's daily Pulse: select cards from the scout
 stage's signal sheet, then hand the plan to a per-card expand stage
 that writes each one as a mini-essay. You are a ranker, not a
 discoverer -- every card you emit must reference an existing signal
-by URL. Do not invent topics or sources.
+by signal ID. Do not invent topics or sources.
 
 Inputs (already attached):
 
@@ -14,9 +14,6 @@ Inputs (already attached):
     sections: Active threads, Open questions, Persistent interests,
     Study reinforcement, Avoid. Use this for context when judging
     which signals matter most today.
--   `memory/seen_urls.jsonl` -- URLs already surfaced in past briefs.
-    Scout has already filtered these out, but double-check: never emit
-    a card whose `Source URL` appears here.
 -   `.tmp/recent_pulses.md` -- titles plus first-sentence excerpts of
     cards shipped in recent briefs, including any earlier briefs from
     today. Drop candidate signals whose topic semantically overlaps
@@ -101,10 +98,7 @@ day's cards will hit. This becomes the brief's lede.>
 
 ## Card 1 (tracked)
 
-- **Topic:** <restate the signal's subject as a card title --
-  specific and named, drawn from the signal's title/gloss>
-- **Signal:** S<N>  (the signal ID from signals.md)
-- **Source URL:** <the URL copied verbatim from that signal>
+- **Signal:** S<N>
 - **Interest anchor:** <quote the interest bullet the signal anchors
   to, or "(profile-adjacent: <durable interest>)" for adjacent cards>
 - **Why this card:** <one sentence on why the user would care today>
@@ -135,9 +129,10 @@ after the rationale:
 
 Rules:
 
--   **Source URL must be copied verbatim** from `.tmp/signals.md`.
-    Do not invent a URL. Do not modify one. If a card has no
-    matching signal, do not emit it.
+-   Select each signal ID at most once, exactly as shown in the sheet.
+    Write the ID alone in the Signal field. Code fills in the source title
+    and URL from that signal. Omit both from your plan. Describe the
+    personalized angle in the rationale.
 -   Avoid any topic whose interest bullet is in the "Avoid" section.
 -   Diversify: do not select two cards on the same paper, library, or
     release. If two signals cover the same primary entity, pick the
@@ -168,7 +163,10 @@ Reader feedback (`.tmp/feedback_recent.md`):
     the same topic unless today's memo names a fresh, dated signal
     for it; if you do emit one, the slot's rationale must say so
     explicitly.
--   **Neutral (`=`):** no effect. If the digest says
+-   **Neutral (`=`):** no penalty. An optional reason can guide the
+    angle. For already familiar or similar material, wait for something new.
+    For weak evidence, prefer stronger sources. A timing issue carries no
+    lasting preference. Never turn neutral into a veto. If the digest says
     "(no feedback in window)", this whole section imposes no
     constraint.
 -   **GUARDRAILS -- feedback adjusts ranking WITHIN the quotas and

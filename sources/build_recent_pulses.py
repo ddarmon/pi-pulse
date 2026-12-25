@@ -62,6 +62,8 @@ def parse_cards(text: str) -> list[tuple[str, list[str]]]:
 def extract_first_sentence(body_lines: list[str], max_chars: int = 200) -> str:
     paragraph: list[str] = []
     for line in body_lines:
+        if not paragraph and line.strip().startswith("*Evidence: "):
+            continue
         if line.strip() == "":
             if paragraph:
                 break

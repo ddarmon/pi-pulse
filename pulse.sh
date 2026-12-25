@@ -39,6 +39,7 @@
 # Per-run logs land in logs/${RUN_ID}/:
 #   distill.log.md  scout.log.md  plan.log.md  expand.log.md
 #   egress.log  egress.md  capabilities.jsonl  dropped.md  summary.md  *.err
+#   ollama.log  Endpoint readiness attempts, when a stage uses Ollama
 #
 # Configuration (env vars; see .env.example):
 #   PI_PULSE_NOTES_DIR        Directory tree of YYYY/MM/DD/*.md notes
@@ -82,7 +83,7 @@ cd "$(dirname "$0")"
 
 # Tighten pre-existing sensitive files as well as newly created artifacts.
 # (umask affects creation only.) Missing files are normal on a fresh clone.
-for sensitive_file in .env memory/interests.md memory/feedback.jsonl; do
+for sensitive_file in .env memory/interests.md memory/feedback.jsonl memory/private_terms.txt; do
   [[ -e "$sensitive_file" ]] && chmod 600 "$sensitive_file"
 done
 
@@ -171,13 +172,17 @@ for shared in auth.json trust.json settings.json; do
 done
 export PI_CODING_AGENT_DIR="$PI_AGENT_DIR"
 
-# Total attempts for each single-shot synthesis stage (distill/scout/plan).
-# A reasoning model can end a synthesis turn inside its reasoning channel and
-# emit no answer text, leaving a 0-byte file; a fresh sample almost always
-# succeeds. glm-5.2 did this on ~20% of heavy turns (it killed the 08-21 and
-# 08-30 runs outright); glm-5.3 has not been seen to, but the guard is cheap
-# and covers a swap back. See run_pi_retry below.
+# Wall-clock limit per attempt. Keep failed partial text out of later stages.
 SYNTH_RETRIES="${PI_PULSE_SYNTH_RETRIES:-3}"
+STAGE_TIMEOUT="${PI_PULSE_STAGE_TIMEOUT:-360}"
+export PI_PULSE_EXPAND_TIMEOUT="${PI_PULSE_EXPAND_TIMEOUT:-240}"
+export PI_PULSE_SCOUT_FEEDBACK="${PI_PULSE_SCOUT_FEEDBACK:-pilot}"
+for limit in "$SYNTH_RETRIES" "$STAGE_TIMEOUT" "$PI_PULSE_EXPAND_TIMEOUT"; do
+  if ! [[ "$limit" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: retries and timeouts must be positive integers" >&2
+    exit 1
+  fi
+done
 
 NOTES_SINCE="${PI_PULSE_NOTES_SINCE:-30}"
 SESH_SINCE="${PI_PULSE_SESH_SINCE:-7}"
@@ -233,14 +238,7 @@ fi
 
 log() { echo "[$(date +%H:%M:%S)] $*"; }
 
-# Run a single-shot pi synthesis stage, retrying if it yields EMPTY output.
-# Guards the glm-5.2 "thinking runaway": the model can end its turn inside the
-# reasoning channel and emit no answer text, leaving a 0-byte file. A fresh
-# sample almost always succeeds; cost is one extra pi call (fine under the
-# unlimited Ollama subscription). Errexit is suspended for the body because
-# callers invoke this as `if ! run_pi_retry ...`, so a nonzero pi exit just
-# triggers another attempt. Output is judged by file size, not pi's exit code.
-#   run_pi_retry <outfile> <errfile> <label> -- pi <args...>
+# Retry empty responses, nonzero exits and timeouts, retaining diagnostics.
 run_pi_retry() {
   local out=$1 err=$2 label=$3; shift 3
   [[ "$1" == "--" ]] && shift
@@ -250,13 +248,21 @@ run_pi_retry() {
       log "ERROR: could not record ${label} capability flags"
       return 1
     fi
-    "$@" > "$out" 2>"$err"
-    if [[ -s "$out" ]]; then
+    local rc=0 reason="empty output"
+    python3 sources/run_bounded.py "$STAGE_TIMEOUT" "$@" > "$out" 2>"$err" || rc=$?
+    if [[ $rc == 0 ]] && LC_ALL=C grep -q '[^[:space:]]' "$out"; then
       (( n > 1 )) && log "  ${label}: recovered on attempt ${n}/${SYNTH_RETRIES}"
       return 0
     fi
-    log "  ${label}: EMPTY output on attempt ${n}/${SYNTH_RETRIES} (thinking runaway); resampling"
-    (( n++ ))
+    if [[ $rc == 124 ]]; then reason="deadline exceeded"
+    elif grep -qi ECONNREFUSED "$err"; then reason="connection refused"
+    elif [[ $rc != 0 ]]; then reason="exit $rc"
+    fi
+    cp "$err" "$err.attempt-$n"
+    : > "$out"
+    log "  ${label}: $reason on attempt ${n}/${SYNTH_RETRIES}, see $err.attempt-$n"
+    (( n < SYNTH_RETRIES )) && sleep $((n * 2))
+    n=$((n + 1))
   done
   return 1
 }
@@ -276,7 +282,16 @@ if ! mkdir "$LOCK_DIR" 2>/dev/null; then
 fi
 trap 'rm -rf "$LOCK_DIR"' EXIT
 echo "pid=$$ run_id=${RUN_ID} started=$(date -Iseconds)" > "$LOCK_DIR/info"
+if [[ -e "${OUT%.md}.feedback.md" ]]; then
+  log "ERROR: rating file already exists for $RUN_ID. Choose a different run ID to preserve reviews."
+  exit 1
+fi
 : > "$PI_PULSE_CAPABILITY_LOG"
+: > "$LOG_DIR/missing-inputs.txt"
+record_gap() {
+  echo "$1" >> "$LOG_DIR/missing-inputs.txt"
+  log "WARN: $1 signals may be incomplete"
+}
 
 # Find the newest .jsonl under a directory (recursive).
 newest_session() {
@@ -285,19 +300,24 @@ newest_session() {
     | head -n 1
 }
 
+run_start=$SECONDS
 # 0. Sanity: make sure ollama is up. Cloud-routed models still need the
-# local daemon to proxy. Start it if any stage's resolved provider is ollama.
-needs_ollama=0
-for _prov in "$DISTILL_PROVIDER" "$SCOUT_PROVIDER" "$PLAN_PROVIDER" "$EXPAND_PROVIDER" "$LEDE_PROVIDER"; do
-  [[ "$_prov" == "ollama" ]] && needs_ollama=1
-done
-if [[ "$needs_ollama" == 1 ]]; then
-  if ! curl -sf --max-time 3 http://127.0.0.1:11434/api/version >/dev/null; then
-    log "ollama not reachable on 11434; starting in background"
-    nohup ollama serve >/dev/null 2>&1 &
-    sleep 5
-  fi
-fi
+# configured gateway. Its service manager owns startup and recovery.
+check_ollama() {
+  local stage=$1 provider
+  shift
+  for provider in "$@"; do
+    [[ "$provider" == ollama ]] || continue
+    if python3 sources/check_ollama.py "$PI_AGENT_DIR/models.json" "$stage" \
+         >>"$LOG_DIR/ollama.log" 2>&1; then
+      log "Ollama ready for $stage"
+      return 0
+    fi
+    log "Ollama unavailable for $stage. See $LOG_DIR/ollama.log"
+    return 1
+  done
+  return 0
+}
 
 # 0a2. The catalog must actually describe every model this run uses. An
 # unknown id still runs (Pi passes it through as a custom id) but loses
@@ -315,17 +335,21 @@ if ! uv run sources/check_models.py "$PI_AGENT_DIR/models.json" \
   exit 1
 fi
 log "model catalog: $(basename "$PI_AGENT_DIR")/models.json verified for 5 stages"
+if ! check_ollama brief "$DISTILL_PROVIDER" "$SCOUT_PROVIDER" "$PLAN_PROVIDER" "$EXPAND_PROVIDER"; then
+  log "ERROR: aborting before collection because the configured Ollama endpoint is unavailable"
+  exit 1
+fi
 
 # 0b. Ensure Anki is running so AnkiConnect can serve collect_anki.py.
 if ! curl -sf --max-time 2 http://127.0.0.1:8765 -d '{"action":"version","version":6}' >/dev/null 2>&1; then
   log "AnkiConnect not reachable; launching Anki"
-  open -g -a Anki
+  open -g -a Anki || log "WARN: Anki launch failed"
   for _i in $(seq 1 15); do
     sleep 2
     curl -sf --max-time 2 http://127.0.0.1:8765 -d '{"action":"version","version":6}' >/dev/null 2>&1 && break
   done
   if ! curl -sf --max-time 2 http://127.0.0.1:8765 -d '{"action":"version","version":6}' >/dev/null 2>&1; then
-    log "WARN: Anki did not respond after 30s; Anki signals will be empty"
+    log "WARN: Anki did not respond after 30s"
   fi
 fi
 
@@ -337,11 +361,22 @@ fi
 # and the collector already degrades to an empty bundle.
 if curl -sf --max-time 2 http://127.0.0.1:8765 -d '{"action":"version","version":6}' >/dev/null 2>&1; then
   if curl -sf --max-time 60 http://127.0.0.1:8765 \
-       -d '{"action":"sync","version":6}' >/dev/null 2>&1; then
+       -d '{"action":"sync","version":6}' 2>/dev/null \
+       | python3 -c 'import json,sys; sys.exit(json.load(sys.stdin)["error"] is not None)' 2>"$LOG_DIR/anki-sync.err"; then
     log "anki: synced with AnkiWeb"
   else
-    log "WARN: anki sync failed; study signals may be stale"
+    log "WARN: anki sync failed, study signals may be stale"
+    record_gap anki-sync
   fi
+else
+  record_gap anki-sync
+fi
+
+# Read promptly while AnkiConnect is available.
+log "collecting anki signals"
+if ! uv run sources/collect_anki.py > .tmp/anki_signals.md 2>"$LOG_DIR/collect-anki.err" \
+   || [[ ! -s .tmp/anki_signals.md ]] || grep -Eq 'no Anki signal succeeded|anki_search.py not found' "$LOG_DIR/collect-anki.err"; then
+  record_gap anki
 fi
 
 # 0c. The in-repo broker is the only network surface exposed to scout.
@@ -353,15 +388,27 @@ fi
 
 # 1. Collect
 log "collecting notes (${NOTES_SINCE}d)"
-uv run sources/collect_obsidian.py --since "$NOTES_SINCE" > .tmp/chats_recent.md 2>"$LOG_DIR/collect-obsidian.err"
+if ! uv run sources/collect_obsidian.py --since "$NOTES_SINCE" > .tmp/chats_recent.md 2>"$LOG_DIR/collect-obsidian.err"; then
+  record_gap obsidian
+  log "ERROR: obsidian collector failed"
+  exit 1
+elif [[ ! -s .tmp/chats_recent.md ]] || grep -Eq 'WARN|ERROR|directory not found' "$LOG_DIR/collect-obsidian.err"; then
+  record_gap obsidian
+fi
 if [[ -n "$SESH_MULTI_HOST" ]]; then
   log "collecting sesh sessions (${SESH_SINCE}d, hosts: ${SESH_HOSTS:-all available})"
 else
   log "collecting sesh sessions (${SESH_SINCE}d, this machine)"
 fi
-uv run sources/collect_sesh.py "${sesh_args[@]}" > .tmp/sesh_recent.md 2>"$LOG_DIR/collect-sesh.err"
-log "collecting anki signals"
-uv run sources/collect_anki.py                            > .tmp/anki_signals.md 2>"$LOG_DIR/collect-anki.err" || true
+sesh_start=$SECONDS
+if ! uv run sources/collect_sesh.py "${sesh_args[@]}" > .tmp/sesh_recent.md 2>"$LOG_DIR/collect-sesh.err"; then
+  record_gap sesh
+  log "ERROR: sesh collector failed"
+  exit 1
+elif [[ ! -s .tmp/sesh_recent.md ]] || grep -Eq 'WARN|ERROR|directory not found' "$LOG_DIR/collect-sesh.err"; then
+  record_gap sesh
+fi
+log "session collection finished in $((SECONDS - sesh_start))s"
 
 # 1b. Build recent-pulses bundle (scout and plan both consume this).
 # --exclude-stem skips this run's own brief if one already exists from a
@@ -387,16 +434,11 @@ uv run sources/build_recent_pulses.py --days "$HISTORY_DAYS" \
 # directly from pulse.sh, as the collect calls above already prove. The
 # child script stays for manual/interactive use, where it works.
 log "sweeping card feedback"
+# A failed sweep must not silently reuse a stale digest.
+printf '# Recent feedback (last 14 days)\n\n(no feedback in window)\n' > .tmp/feedback_recent.md
 {
-  # Pull back any edits made to the delivered copy when it is newer.
+  # The web editor and the local Markdown files share one source of truth.
   shopt -s nullglob; fbfiles=(out/*.feedback.md); shopt -u nullglob
-  for f in "${fbfiles[@]}"; do
-    rid="$(basename "$f" .feedback.md)"
-    if [[ -n "${PI_PULSE_DELIVERY:-}" ]]; then
-      dfb="$PI_PULSE_DELIVERY/${rid}.feedback.md"
-      [[ -f "$dfb" && ( ! -f "$f" || "$dfb" -nt "$f" ) ]] && cp "$dfb" "$f"
-    fi
-  done
   # Cap each digest section so the plan-stage prior stays small
   # (an uncapped digest ballooned the plan pi call; see CLAUDE.md).
   if (( ${#fbfiles[@]} )); then
@@ -410,16 +452,6 @@ log "sweeping card feedback"
 } >"$LOG_DIR/ingest-feedback.log" 2>&1 \
   || log "WARN: feedback ingest failed; see $LOG_DIR/ingest-feedback.log"
 
-# The plan stage attaches .tmp/feedback_recent.md unconditionally; a
-# missing file would sink the pi call as a bad @-attachment. The ingest
-# block above is non-fatal (and on a fresh clone has nothing to sweep),
-# so guarantee the file exists with the same stub the digest builder
-# writes for an empty window.
-if [[ ! -f .tmp/feedback_recent.md ]]; then
-  printf '# Recent feedback (last 14 days)\n\n(no feedback in window)\n' \
-    > .tmp/feedback_recent.md
-fi
-
 # 2. Distill (no tools)
 log "distill stage: ${DISTILL_PROVIDER}/${DISTILL_MODEL}${DISTILL_THINKING:+ thinking=$DISTILL_THINKING}"
 distill_start=$SECONDS
@@ -431,7 +463,7 @@ if ! run_pi_retry .tmp/interests_today.md "$LOG_DIR/distill.err" distill -- \
       --session-dir "$SESSION_DIR/distill" \
       @.tmp/chats_recent.md @.tmp/sesh_recent.md \
       @.tmp/anki_signals.md @memory/interests.md ; then
-  log "ERROR: distill stage produced empty output after $SYNTH_RETRIES attempts. See $LOG_DIR/distill.err"
+  log "ERROR: distill stage failed after $SYNTH_RETRIES attempts. See $LOG_DIR/distill.err"
   exit 1
 fi
 log "distill finished in $((SECONDS - distill_start))s"
@@ -455,8 +487,15 @@ uv run sources/scrub_memo.py memory/interests.md \
   > .tmp/interests_profile_web.md 2> "$LOG_DIR/scrub-profile.err"
 uv run sources/scrub_memo.py .tmp/recent_pulses.md \
   > .tmp/recent_pulses_web.md 2> "$LOG_DIR/scrub-recent-pulses.err"
+: >> memory/seen_urls.jsonl
 uv run sources/scrub_memo.py memory/seen_urls.jsonl \
   > .tmp/seen_urls_web.jsonl 2> "$LOG_DIR/scrub-seen-urls.err"
+
+python3 sources/filter_signals.py --recent-unavailable > .tmp/unavailable_raw.md
+uv run sources/scrub_memo.py .tmp/unavailable_raw.md \
+  > .tmp/unavailable.md 2> "$LOG_DIR/scrub-unavailable.err"
+uv run sources/scout_feedback.py seed "$RUN_ID" "$LOG_DIR/scout-feedback.json" \
+  > .tmp/scout_feedback.md
 
 # 3. Scout (web search/fetch enabled): discover fresh primary sources
 # per interest cluster, emit structured signals.md.
@@ -477,8 +516,9 @@ if ! run_pi_retry .tmp/signals_raw.md "$LOG_DIR/scout.err" scout -- \
       --no-context-files --no-extensions --no-skills \
       --session-dir "$SESSION_DIR/scout" \
       @.tmp/interests_web.md @.tmp/interests_profile_web.md \
-      @.tmp/seen_urls_web.jsonl @.tmp/recent_pulses_web.md ; then
-  log "ERROR: scout stage produced empty signals after $SYNTH_RETRIES attempts. See $LOG_DIR/scout.err"
+      @.tmp/seen_urls_web.jsonl @.tmp/recent_pulses_web.md \
+      @.tmp/unavailable.md @.tmp/scout_feedback.md ; then
+  log "ERROR: scout stage failed after $SYNTH_RETRIES attempts. See $LOG_DIR/scout.err"
   exit 1
 fi
 log "scout finished in $((SECONDS - scout_start))s"
@@ -499,6 +539,8 @@ if ! uv run sources/filter_signals.py .tmp/signals_raw.md \
   log "ERROR: filter_signals failed. See $LOG_DIR/filter-signals.err"
   exit 1
 fi
+uv run sources/scout_feedback.py report "$LOG_DIR/scout-feedback.json" \
+  .tmp/signals_raw.md .tmp/signals.md || log "WARN: scout pilot report unavailable"
 if [[ ! -s .tmp/signals.md ]]; then
   log "ERROR: every scout signal was filtered out (seen or unfetchable)."
   log "       See $LOG_DIR/filter-signals.err"
@@ -512,20 +554,7 @@ log "signals: ${signals_kept}/${signals_raw} kept after ledger filter"
 # Plan also receives the reader-feedback digest (.tmp/feedback_recent.md,
 # refreshed in step 1c) as a ranking prior. Log a one-line census of it so
 # a run's steering input is visible in the run log and summary.
-if grep -q '^(no feedback in window)$' .tmp/feedback_recent.md; then
-  fb_census="empty"
-else
-  fb_census=$(awk '
-    /^## Valued /           {sec="v"; next}
-    /^## Neutral /          {sec="n"; next}
-    /^## Not valued /       {sec="x"; next}
-    /^## Avoid candidates / {sec="a"; next}
-    /^## /                  {sec="";  next}
-    /^- / { if (sec=="v") v++; else if (sec=="n") n++;
-            else if (sec=="x") x++; else if (sec=="a") a++ }
-    END { printf "%d valued / %d neutral / %d not-valued / %d avoid", v, n, x, a }
-  ' .tmp/feedback_recent.md)
-fi
+fb_census=$(python3 sources/build_feedback_digest.py --census .tmp/feedback_recent.md)
 log "feedback digest: ${fb_census}"
 log "plan stage: ${PLAN_PROVIDER}/${PLAN_MODEL}${PLAN_THINKING:+ thinking=$PLAN_THINKING} (caps T=${TRACKED} A=${ADJACENT} B=${BRIDGE} F=${FOLLOWUP})"
 plan_start=$SECONDS
@@ -541,9 +570,8 @@ if ! run_pi_retry .tmp/plan.md "$LOG_DIR/plan.err" plan -- \
       --no-tools --no-context-files --no-extensions --no-skills \
       --session-dir "$SESSION_DIR/plan" \
       @.tmp/signals.md @.tmp/interests_today.md \
-      @.tmp/recent_pulses.md @.tmp/feedback_recent.md \
-      @memory/seen_urls.jsonl ; then
-  log "ERROR: plan stage produced empty output after $SYNTH_RETRIES attempts. See $LOG_DIR/plan.err"
+      @.tmp/recent_pulses.md @.tmp/feedback_recent.md ; then
+  log "ERROR: plan stage failed after $SYNTH_RETRIES attempts. See $LOG_DIR/plan.err"
   exit 1
 fi
 log "plan finished in $((SECONDS - plan_start))s"
@@ -578,6 +606,8 @@ export SESSION_DIR EXPAND_PROVIDER EXPAND_MODEL EXPAND_THINKING
 export PI_PULSE_EGRESS_LOG="$PWD/$LOG_DIR/egress.log"
 awk '{print $1}' "$MANIFEST_FILE" \
   | xargs -n1 -P "$EXPAND_PARALLEL" "$PWD/sources/expand_slot.sh"
+cp "$MANIFEST_FILE" "$LOG_DIR/manifest.tsv"
+uv run sources/finalize_cards.py .tmp/expand 2> "$LOG_DIR/finalize-cards.err"
 log "expand finished in $((SECONDS - expand_start))s"
 
 # Per-slot session logs (best effort).
@@ -635,7 +665,7 @@ split_dropped=$(grep -c '^DROPPED ' "$LOG_DIR/split-plan.err" || true)
       if [[ -z "$reason" ]]; then
         reason="unknown (no DROPPED line on stderr; see $err)"
       fi
-      echo "- slot=$slot_id tag=${slot_tag} ${reason}"
+      echo "- slot=$slot_id tag=${slot_tag} ${reason#slot=* }"
       dropped_count=$((dropped_count + 1))
     fi
   done < "$MANIFEST_FILE"
@@ -659,7 +689,8 @@ if [[ "$lede_drops" -gt 0 && "$dropped_count" -lt "$SLOT_COUNT" ]]; then
   lede_start=$SECONDS
   mkdir -p "$SESSION_DIR/lede"
   lede=""
-  if run_pi_retry .tmp/expand/lede.md "$LOG_DIR/lede.err" lede -- \
+  if check_ollama lede "$LEDE_PROVIDER" \
+     && run_pi_retry .tmp/expand/lede.md "$LOG_DIR/lede.err" lede -- \
      env -u BRAVE_API_KEY pi -p "$(cat prompts/compose_lede.md)" \
         --provider "$LEDE_PROVIDER" --model "$LEDE_MODEL" \
         ${lede_think[@]+"${lede_think[@]}"} \
@@ -839,15 +870,26 @@ if [[ -n "${PI_PULSE_DELIVERY:-}" ]]; then
       cp -R out/assets/mathjax "$PI_PULSE_DELIVERY/assets/"
     fi
   fi
-  if [[ -n "$FEEDBACK" && -f "$FEEDBACK" ]]; then
-    cp "$FEEDBACK" "$PI_PULSE_DELIVERY/${RUN_ID}.feedback.md"
+fi
+
+log "delivered in $((SECONDS - run_start))s"
+printf '%s\n' "$((SECONDS - run_start))" > "$LOG_DIR/delivery-seconds.txt"
+
+python3 sources/scout_feedback.py delivered .tmp/expand "$LOG_DIR/delivered.json" \
+  || log "WARN: could not record delivered card IDs"
+if [[ -n "${PI_PULSE_FEEDBACK_HOST:-}" ]]; then
+  if ! python3 sources/run_bounded.py 15 python3 sources/check_feedback.py \
+      "$PI_PULSE_FEEDBACK_HOST" "${PI_PULSE_FEEDBACK_PORT:-8377}" "$RUN_ID" \
+      > "$LOG_DIR/feedback-check.log" 2>&1; then
+    : > "$LOG_DIR/feedback-check.failed"
+    log "WARN: feedback index did not return this brief, see $LOG_DIR/feedback-check.log"
   fi
 fi
 
 # 8b. Weekly automatic profile update. Proposes 0-6 evidence-grounded edits
 # to memory/interests.md from the last SUGGEST_DAYS days of archived memos
-# plus the full feedback digest, then applies all of them except any that
-# touch `## Avoid` (the reader's veto, changed only by hand). The profile
+# plus the full feedback digest. Hold demotions, Avoid and changes lacking
+# distinct dated evidence for manual review. The profile
 # is snapshotted to memory/interests-history/ before any write, and
 # out/profile/<RUN_ID>.json records what applied, what was left for the
 # reader, and the diff; the feedback server lists it on its index page.
@@ -885,6 +927,7 @@ elif profile_update_due; then
   {
     uv run sources/check_models.py "$PI_AGENT_DIR/models.json" \
       --require suggest "$SUGGEST_PROVIDER" "$SUGGEST_MODEL" "$SUGGEST_THINKING" \
+    && check_ollama suggest "$SUGGEST_PROVIDER" \
     && uv run sources/build_feedback_digest.py --max-per-section 0 \
          --out .tmp/feedback_suggest.md \
     && uv run sources/build_suggest_input.py --days "$SUGGEST_DAYS" \
@@ -896,13 +939,15 @@ elif profile_update_due; then
            --no-tools --no-context-files --no-extensions --no-skills \
            --session-dir "$SESSION_DIR/suggest" \
            @memory/interests.md @.tmp/suggest_input.md \
-    && uv run sources/apply_updates.py --auto \
+    && uv run sources/apply_updates.py --auto --evidence-input .tmp/suggest_input.md \
          --proposals .tmp/profile_updates.md \
          --report "out/profile/${RUN_ID}.json" \
          --run-id "$RUN_ID" --model "$SUGGEST_MODEL"
   } > "$LOG_DIR/profile-update.log" 2>&1 </dev/null \
     && log "profile update: $(python3 -c 'import json,sys; r=json.load(open(sys.argv[1])); print(len(r["applied"]), "applied,", len(r["left_for_reader"]), "left for you,", len(r["unmatched"]), "unmatched")' "out/profile/${RUN_ID}.json" 2>/dev/null || echo "done") (see $LOG_DIR/profile-update.log)" \
     || log "WARN: profile update failed; see $LOG_DIR/profile-update.log"
+  python3 sources/profile_review.py >> "$LOG_DIR/profile-update.log" 2>&1 \
+    || log "WARN: profile review failed, see $LOG_DIR/profile-update.log"
 else
   log "profile update: not due"
 fi

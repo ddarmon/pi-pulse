@@ -40,24 +40,17 @@ discovered URLs), not imagined sources, so cards rarely drop in expand.
     answered 202 with no text on 2026-10-27 and cost that run its bridge
     card. It then deterministically drops signals
     whose normalized URL is in `memory/seen_urls.jsonl` (already
-    surfaced) or `memory/unfetchable_urls.jsonl` (committed before
-    but the expand fetch failed), dedupes within the sheet, and
-    writes the surviving pool to `.tmp/signals.md`. It also blocks a
-    whole **host** once the unfetchable ledger holds
-    `--host-block-threshold` (default 2) distinct failed URLs for it,
-    keyed on the host the fetch actually died at: a publisher that
-    refuses us (MDPI 403'd three times across two papers and an alias
-    in one fortnight) is a property of the source, not of the URL, so
-    a per-URL ledger never learns it. DOI-style resolvers are never
-    host-blocked -- they front every publisher, so banning one would
-    ban a whole class of academic signals. The scout prompt
-    still receives the seen ledger so the model doesn't waste query
-    budget, but ledger enforcement lives in code.
+    surfaced) or on cooldown in `memory/unfetchable_urls.jsonl`. It also
+    deduplicates within the sheet. Only repeated recent denials on distinct
+    targets across runs can block a host. See `sources/source_failures.py`
+    for periods and legacy classification. Scout receives active exclusions,
+    the scrubbed seen ledger and optionally one valued title. The latter is
+    a 30-day pilot within the existing budgets. See README for controls.
 4.  **plan** -- `pi -p prompts/compose_plan.md --no-tools
     --no-context-files --no-extensions --no-skills` ranks
-    scout signals into card slots. Each slot's `Source URL:` is
-    copied verbatim from `.tmp/signals.md` -- plan never invents URLs
-    or topics. `PI_PULSE_CARDS_{TRACKED,ADJACENT,BRIDGE,FOLLOWUP}` are
+    scout signals into slots by ID. This stage receives recent coverage
+    and the rating digest. The full seen ledger stays out of planning.
+    `PI_PULSE_CARDS_{TRACKED,ADJACENT,BRIDGE,FOLLOWUP}` are
     CAPS, not targets: on slow signal days the brief shrinks rather
     than padding. Default caps 5/2/1/1. The reader-feedback digest
     (`.tmp/feedback_recent.md`) is attached as a ranking prior:
@@ -67,9 +60,8 @@ discovered URLs), not imagined sources, so cards rarely drop in expand.
     per `memo_anchor`/thread) binds before feedback steering so
     "more like this" cannot concentrate the brief onto one thread.
 5.  **expand** -- `sources/split_plan.py` writes one
-    `.tmp/expand/NN/slot.md` per planned card, verifying each slot's
-    `Source URL:` against `.tmp/signals.md` (normalized comparison);
-    a slot whose URL is missing or not in the sheet never reaches the
+    `.tmp/expand/NN/slot.md` per planned card, resolving its title and URL
+    by unique signal ID. A missing or contradictory source never reaches the
     manifest and is reported as a split-stage drop in
     `logs/${RUN_ID}/dropped.md`. `sources/expand_slot.sh`
     is invoked once per slot via `xargs -P
@@ -77,7 +69,9 @@ discovered URLs), not imagined sources, so cards rarely drop in expand.
     guard fetches the manifest's committed Source URL before Pi starts
     (one bounded fetch; one bounded search fallback on failure). The
     resulting `page.md` is attached to a sealed no-tools expand call,
-    which writes 250--400 words to `.tmp/expand/NN/body.md`. Drops are reported
+    which writes 250–400 words for a page or 80–140 for a snippet lead.
+    `finalize_cards.py` checks the rendered link, sets the planned tag and
+    labels the evidence in `.tmp/expand/NN/body.md`. Drops are reported
     on stderr (`DROPPED slot=NN reason=...`) and aggregated into
     `logs/${RUN_ID}/dropped.md` -- never into the delivered brief.
 6.  **deliver** -- stitch `.tmp/expand/theme.md` (lifted from plan)
@@ -108,8 +102,9 @@ discovered URLs), not imagined sources, so cards rarely drop in expand.
     write an editable feedback companion file at
     `out/${RUN_ID}.feedback.md` via
     `sources/build_feedback_template.py` (one numbered line per
-    delivered card; generation is non-fatal); copy `.md`, `.html`, and
-    `.feedback.md` to `$PI_PULSE_DELIVERY` if set.
+    delivered card). Only brief Markdown, HTML and assets go to
+    `$PI_PULSE_DELIVERY`. Web and terminal reviewers share locked,
+    per-card edits. The ingest step reads the checkout's `out/` only.
 
 ## Cost and runtime awareness
 
@@ -137,7 +132,7 @@ of the weekly cap, but a burst of manual reruns is not free.
     files and commit only the `.example` template. Deployment state
     belongs in `DEPLOYMENT.local.md`, not in this file. `memory/interests.md`,
     `memory/seen_urls.jsonl`, `memory/unfetchable_urls.jsonl`,
-    `memory/feedback.jsonl`, `out/`, `logs/`, `.pulse-sessions/`,
+    `memory/feedback.jsonl`, `memory/private_terms.txt`, `out/`, `logs/`, `.pulse-sessions/`,
     `.env`, and `memory/interests.md.local` are all gitignored. The
     `.example` and `.template` counterparts are committed.
 -   **Pi-call count is variable.** `pulse.sh` invokes `pi` for distill,
@@ -185,7 +180,7 @@ of the weekly cap, but a burst of manual reruns is not free.
         `max`. On one 167.8k-token distill input, low 24.7s / high 48.4s /
         max 143.7s.
     3.  distill/scout/plan stay wrapped by `run_pi_retry` in `pulse.sh`,
-        which resamples on 0-byte output up to `PI_PULSE_SYNTH_RETRIES`
+        which retries failed, timed-out or empty calls up to `PI_PULSE_SYNTH_RETRIES`
         (default 3). glm-5.3 showed no empty completion in ~50 calls, but
         the guard costs nothing and still covers a model swap back.
 -   **Why glm-5.2 was replaced (2026-08-30).** glm-5.2 is a reasoning model
@@ -413,10 +408,11 @@ step 1c.
 `sources/build_suggest_input.py` (each memo already covers 30 days of
 chats), and runs one sealed no-tools `pi` call on
 `prompts/suggest_profile.md` for 0--6 `ADD`/`EDIT`/`DEMOTE` proposals.
-`sources/apply_updates.py --auto` then applies every proposal **except
-one that touches `## Avoid`** -- an ADD into it, or an EDIT/DEMOTE whose
-target is *located* in it, whatever the proposal's own `Section:` says.
-The Avoid list is the reader's veto and changes only by hand. Targets are
+`sources/apply_updates.py --auto --evidence-input .tmp/suggest_input.md`
+holds demotions, changes to `## Avoid` and unsupported proposals for review.
+ADD requires citations on two dates and EDIT needs dated activity.
+`sources/profile_review.py` generates `out/profile/aging.md` for `/aging`.
+Targets are
 matched whitespace-normalized (wrapped bullets match); a missing or
 ambiguous target is reported, never guessed. The profile is snapshotted
 to `memory/interests-history/` before any write, so a bad week reverts by
@@ -483,8 +479,7 @@ for stdin EOF, so an ssh session that leaves stdin open hangs the call
     because the rewrite failed (`omitted`).
 -   `logs/${RUN_ID}/grounding.md` -- how many delivered cards came from the
     committed primary source vs the search-snippet fallback, naming each
-    snippet-grounded slot. A fallback card never appears in `dropped.md`,
-    so this is the only place that degradation is visible.
+    snippet-grounded slot. Each delivered card also carries a label.
 -   `logs/${RUN_ID}/egress.log` -- append-only JSONL of every guarded
     outbound attempt; `egress.md` is the post-run invariant/provenance audit.
 -   `logs/${RUN_ID}/capabilities.jsonl` -- prompt-free evidence of provider,
@@ -506,14 +501,14 @@ for stdin EOF, so an ssh session that leaves stdin open hangs the call
     `FILTERED signal=... reason=...` line plus kept/total counts.
 -   `.tmp/expand/NN/{slot.md,body.md,err.log}` -- per-slot plan
     fragment, card body, and stderr (including any `DROPPED` line).
--   `pulse.sh` exits 1 if distill, scout, or plan produces 0-byte
-    output *after `PI_PULSE_SYNTH_RETRIES` attempts* (default 3; each
-    stage is wrapped by `run_pi_retry`, which resamples on empty output
-    -- see the thinking-level notes above), if the ledger
-    filter drops every scout signal, if the egress audit fails, or if every
-    expand slot drops.
-    Logs are preserved. A retried stage logs
-    `<stage>: EMPTY output on attempt N/M ...` / `recovered on attempt N`.
+-   A failed, empty or timed-out synthesis attempt gets a separate stderr
+    log. Defaults are three tries with a 360-second deadline per attempt.
+    A failed or timed-out expansion drops its slot after one try (240 seconds).
+    The runner refuses delivery on a failed required stage, empty sheet,
+    failed audit or zero valid cards.
+-   `logs/<RUN_ID>/scout-feedback.json` and `delivered.json` link pilot
+    assignments and signal IDs to review numbers. `delivery-seconds.txt`
+    excludes weekly maintenance. The index probe is best effort.
 
 ## Known constraints
 
@@ -581,9 +576,10 @@ for stdin EOF, so an ssh session that leaves stdin open hangs the call
 -   Full run history is preserved by default. `PI_PULSE_RETENTION_DAYS=0`
     disables pruning; setting a positive value opts into deletion of only
     date-shaped children under `logs/` and `.pulse-sessions/`.
--   `sesh` requires a built index. `collect_sesh.py` runs `sesh refresh`
-    before `sesh sessions` (idempotent, \~5s). Removing that call will
-    silently break `pulse.sh` under `set -e`.
+-   Multi-host collection uses one discovery pass on supported sesh installs.
+    Keep `sesh refresh` on the CLI fallback. The batch worker relies on
+    version-specific internals. Check export equivalence before widening
+    the version gate.
 -   `pi --session-dir` routes session JSONLs off
     `~/.pi/agent/sessions/`, which is sesh's canonical discovery path.
     Without this, today's pulse run would feed tomorrow's distill via
