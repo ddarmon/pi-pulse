@@ -13,6 +13,7 @@ import {
   guardedGet,
   isForbiddenAddress,
   readEnvValue,
+  readKeychainValue,
   readStreamBounded,
   resolvePublic,
   validateUrlSyntax,
@@ -227,6 +228,18 @@ test("broker reads its API key directly from a dotenv file", () => {
     const envPath = path.join(directory, ".env");
     fs.writeFileSync(envPath, 'BRAVE_API_KEY="brv-test-value"\n');
     assert.equal(readEnvValue("BRAVE_API_KEY", envPath), "brv-test-value");
+    for (const [line, expected] of [
+      ["KEY= # moved", ""],
+      ['KEY="" # moved', ""],
+      ["KEY='' # moved", ""],
+      ['KEY="a # b" # note', "a # b"],
+      ["KEY='a # b'", "a # b"],
+      ["KEY=abc # note", "abc"],
+      ["KEY=abc#def", "abc#def"],
+    ]) {
+      fs.writeFileSync(envPath, line + "\n");
+      assert.equal(readEnvValue("KEY", envPath), expected, line);
+    }
   } finally {
     fs.rmSync(directory, { recursive: true, force: true });
   }
@@ -354,4 +367,39 @@ test("GitHub mapping refuses ambiguous components, credentials and off-site look
     "https://github.com/org/repo/pull/7\\more",
     "https://github.com/topics/example",
   ]) assert.equal(githubSource(url), null, url);
+});
+
+test("broker reads its API key from the macOS Keychain", { skip: process.platform !== "darwin" }, () => {
+  let call;
+  const value = readKeychainValue("BRAVE_API_KEY", (...args) => {
+    call = args;
+    return "brv-test-value\n";
+  });
+  assert.equal(value, "brv-test-value");
+  assert.equal(call[0], "/usr/bin/security");
+  assert.deepEqual(call[1].slice(-3), ["-s", "BRAVE_API_KEY", "-w"]);
+  assert.ok(call[2].timeout > 0);
+  assert.equal(readKeychainValue("BRAVE_API_KEY", () => { throw new Error("not found"); }), null);
+});
+
+test("search asks the Keychain only when .env has no key, and fails without one", async () => {
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "pulse-key-"));
+  const envPath = path.join(directory, ".env");
+  const previous = process.env.PI_PULSE_ENV_FILE;
+  process.env.PI_PULSE_ENV_FILE = envPath;
+  let asked = 0;
+  const lookup = async () => { throw new Error("stopped before the network"); };
+  const readKeychain = () => { asked += 1; return null; };
+  try {
+    fs.writeFileSync(envPath, "PI_MODEL=x\n");
+    await assert.rejects(braveSearch("test", { lookup, readKeychain }), /missing from .env and the macOS Keychain/);
+    assert.equal(asked, 1);
+    fs.writeFileSync(envPath, 'BRAVE_API_KEY="brv-test-value"\n');
+    await assert.rejects(braveSearch("test", { lookup, readKeychain }), (error) => !/missing from/.test(error.message));
+    assert.equal(asked, 1);
+  } finally {
+    if (previous === undefined) delete process.env.PI_PULSE_ENV_FILE;
+    else process.env.PI_PULSE_ENV_FILE = previous;
+    fs.rmSync(directory, { recursive: true, force: true });
+  }
 });

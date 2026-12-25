@@ -4,7 +4,8 @@ This in-repo, dependency-free Node 20 broker is the only tool surface exposed
 to the Pulse scout model. `scout.ts` registers `search(query)` and `fetch(url)`;
 there is no shell or generic filesystem tool.
 
-The guard reads `BRAVE_API_KEY` directly from the repository `.env`, validates
+The guard reads `BRAVE_API_KEY` directly from the repository `.env`, or from
+the macOS login Keychain when `.env` does not set it. It validates
 and DNS-pins every outbound hop, refuses local/non-public addresses and
 nonstandard ports, accepts only HTTP(S) GET, disables compression, streams
 under fixed byte limits, and appends attempts/results to the run's private

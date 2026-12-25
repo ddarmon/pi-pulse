@@ -63,8 +63,10 @@ launchd/                    com.user.pi-pulse.plist.template
     model to the template so it keeps its thinking map and context
     window.
 -   Node.js 20+ for the dependency-free guarded Brave Search broker.
--   A Brave Search API key stored as `BRAVE_API_KEY` in `.env`. The broker
-    reads it directly; model processes do not inherit it.
+-   A Brave Search API key stored as `BRAVE_API_KEY` in the macOS login
+    Keychain (generic password, account = your username) or in `.env`,
+    which wins if both are set. The broker reads it directly; model
+    processes do not inherit it.
 -   [`sesh`](https://github.com/ddarmon/sesh) on `$PATH` for the coding
     session collector.
 -   [Anki](https://apps.ankiweb.net/) desktop with the
@@ -274,8 +276,9 @@ again.
     A failed daily check stops the run before collection. Optional
     introduction rewrites and weekly updates check availability only
     when needed and can fail without blocking delivery.
--   **Web search returns nothing.** Confirm `BRAVE_API_KEY` is present in
-    `.env`, then inspect `logs/<RUN_ID>/egress.log` and `scout.err`.
+-   **Web search returns nothing.** Confirm `BRAVE_API_KEY` is in the
+    Keychain or `.env`, and that no old value in `.env` is overriding the
+    Keychain, then inspect `logs/<RUN_ID>/egress.log` and `scout.err`.
 -   **Security audit refuses delivery.** Inspect `logs/<RUN_ID>/egress.md`.
     `capabilities.jsonl` records only Pi provider/model and security flags
     from the exact invocations; it never records prompt text or credentials.

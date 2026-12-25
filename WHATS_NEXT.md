@@ -464,16 +464,14 @@ and the grounding fetch-vs-fallback ratio.
     `~/.zshrc`, so a key exported only in the shell profile will work
     interactively but silently break the 5:30am cron -- expand will
     return no search results and exit with the same empty-brief error as
-    a context overflow. The key belongs in `.env`, which `pulse.sh`
-    sources explicitly. To verify the launchd path will succeed,
-    simulate its stripped environment:
+    a context overflow. The key belongs in the macOS login Keychain or in
+    `.env`; the guarded broker reads both itself. To check that broker with
+    a stripped environment (this makes one real search):
 
     ``` bash
-    env -i HOME="$HOME" PATH="/opt/homebrew/bin:/usr/bin:/bin" bash -c '
-      cd <repo> &&
-      set -a && source .env && set +a &&
-      ~/.claude/skills/brave-search/search.js "test" -n 1 >/dev/null &&
-      echo OK'
+    cd <repo> &&
+    env -i HOME="$HOME" PATH="/opt/homebrew/bin:/usr/bin:/bin" \
+      node sources/brave-guard/search.js "test" -n 1 >/dev/null && echo OK
     ```
 
     If that prints `OK`, the scheduled run will see the key.
