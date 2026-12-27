@@ -51,6 +51,33 @@ run_pi_retry out err test -- bash -c 'echo partial; echo ECONNREFUSED >&2; exit 
             self.assertIn("connection refused", result.stdout)
             self.assertIn("ECONNREFUSED", (path / "err.attempt-1").read_text())
 
+    def test_silent_provider_errors_are_reported(self):
+        retry = (ROOT / "pulse.sh").read_text().split("run_pi_retry() {", 1)[1].split("\n}", 1)[0]
+        for message, attempts in (("413 body too large", 1), ("503 overloaded", 2)):
+            with self.subTest(message), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp)
+                (path / "sources").mkdir()
+                (path / "sources/log_capability.py").touch()
+                for name in ("run_bounded.py", "session_error.py"):
+                    (path / "sources" / name).symlink_to(ROOT / "sources" / name)
+                (path / "sessions").mkdir()
+                record = json.dumps({"type": "message", "message": {
+                    "role": "assistant", "content": [], "stopReason": "error", "errorMessage": message}})
+                (path / "record").write_text(record + "\n")
+                script = "run_pi_retry() {" + retry + """
+}
+SYNTH_RETRIES=2
+STAGE_TIMEOUT=4
+sleep() { :; }
+log() { echo "$*"; }
+run_pi_retry out err test -- bash -c 'cp record sessions/s.jsonl' pi --session-dir sessions @input
+"""
+                result = subprocess.run(["/bin/bash", "-euc", script], cwd=tmp, text=True, capture_output=True)
+                self.assertEqual(result.returncode, 1)
+                self.assertIn(f"provider error ({message})", result.stdout)
+                self.assertIn(message, (path / "err.attempt-1").read_text())
+                self.assertEqual(len(list(path.glob("err.attempt-*"))), attempts)
+
     def test_anki_errors_and_empty_success(self):
         with contextlib.redirect_stderr(io.StringIO()), patch.object(subprocess, "check_output") as ask:
             for reply in ("{}", "[]", "broken", '{"error":"no"}'):

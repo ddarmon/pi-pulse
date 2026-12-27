@@ -49,17 +49,45 @@ class BatchTest(unittest.TestCase):
     def test_equivalence_and_invalidation(self):
         self.rollout("a", "child", "nested", child=True)
         result = self.collect()
-        self.assertIn("nested", result.stdout)
+        self.assertNotIn("nested", result.stdout)  # subagent text is not the reader's
+        self.assertIn("- [", result.stdout)
         self.assertEqual(result.stdout, self.collect("--cli-only").stdout)
         self.assertIn("cache_hits=1", self.collect().stderr)
-        self.rollout("a", "child", "edited", child=True)
-        self.assertIn("edited", self.collect().stdout)
         self.rollout("a", "root", "other")
-        self.assertIn("reply other", self.collect().stdout)
-        limited = self.collect("--max-chars", "40")
-        self.assertIn("cache_hits=0", limited.stderr)
-        self.assertEqual(limited.stdout, self.collect("--cli-only", "--max-chars", "40").stdout)
+        changed = self.collect()
+        self.assertIn("cache_hits=0", changed.stderr)
+        self.assertIn("reply other", changed.stdout)
         self.assertEqual((self.cache / "pulse-excerpts.json").stat().st_mode & 0o077, 0)
+
+    def test_temporary_folders_are_skipped(self):
+        path = self.rollout("b", "scratch", "synthetic")
+        path.write_text(path.read_text().replace('"/work"', '"/private/tmp/x"'))
+        result = self.collect()
+        self.assertNotIn("synthetic", result.stdout)
+        self.assertIn("temporary=1", result.stderr)
+
+    def test_panel_answer_joins_its_lead(self):
+        copy = self.rollout("b", "copy", "duplicate")
+        copy.write_text(copy.read_text().replace('"shared"', '"copy"'))
+        panels = self.root.parent / "panels"
+        panels.mkdir()
+        answers = {n: {"status": "ready", "text": "view from " + n} for n in ("claude", "agy")}
+        answers["pi"] = {"status": "ready", "text": "reply first"}
+        (panels / "p.json").write_text(json.dumps({
+            "id": "p", "native": "pi", "sessions": {"pi": "shared", "codex": "copy"},
+            "rounds": [{"id": "r", "question": "first", "time": 0, "answers": answers}]}))
+        result = self.collect("--panel-dir", str(panels))
+        self.assertEqual(result.stdout.count("view from"), 1)
+        for text in ("duplicate", "reply first"):
+            self.assertNotIn(text, result.stdout)
+        self.assertIn("p=0.500", result.stderr)
+        self.assertIn("panel_copies=1", result.stderr)
+        self.assertEqual(result.stdout, self.collect("--panel-dir", str(panels)).stdout)
+
+    def test_budget_is_reported(self):
+        result = self.collect("--max-bytes", "10")
+        self.assertIn("omitted=1", result.stderr)
+        self.assertIn("omitted to fit", result.stdout)
 
     def test_distinct_sources_and_hosts(self):
         second = self.rollout("a", "second", "second")

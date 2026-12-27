@@ -260,6 +260,10 @@ again.
     picks topics, what counts as adjacent, drop rules).
 -   `sources/collect_sesh.py --deny-projects "dotfiles,ci"` filters
     noisy projects out of the sesh snapshot.
+-   Session input is your own turns plus each session's last answer,
+    within `PI_PULSE_SESH_MAX_BYTES`. Over it, older sessions are shortened first.
+    Sessions run in temporary folders are skipped, and a sesh-panel
+    question counts once. See `.env.example`.
 -   Change models by setting `PI_PROVIDER` and `PI_MODEL` in `.env`.
 
 ## Troubleshooting

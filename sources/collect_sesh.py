@@ -2,9 +2,10 @@
 """Collect recent sesh sessions for the distill stage.
 
 Uses sesh discovery to find sessions within the last --since N
-days, groups them by project path, and emits the markdown export of
-each (truncated head + tail). Provides a view of recent coding work
-to feed the distill prompt. Requires `sesh` on $PATH; see
+days, groups them by project path, and emits the reader's own turns
+plus the final answer of each (see session_excerpt.py), within a total
+byte budget. Provides a view of recent coding work to feed the distill
+prompt. Requires `sesh` on $PATH; see
 https://github.com/ddarmon/sesh.
 
 By default this reads the sessions on THIS machine, so a brief built on
@@ -29,6 +30,11 @@ Aggregation uses an isolated XDG_CACHE_HOME. With a recognized sesh
 excerpts there. Other installations use CLI export, which cannot safely
 disambiguate duplicate IDs within a provider, so those sessions are
 skipped with a warning.
+
+Sessions run in temporary folders are tests and are skipped. With
+--panel-dir, a sesh-panel question counts once: the reader's turns come
+from the conversation it was asked in, and one participant's answer is
+drawn at random.
 """
 
 from __future__ import annotations
@@ -47,11 +53,9 @@ from pathlib import Path
 from time import perf_counter
 
 
-def truncate(text: str, max_chars: int) -> str:
-    if len(text) <= max_chars:
-        return text
-    half = max_chars // 2
-    return f"{text[:half]}\n\n[... truncated {len(text) - max_chars} chars ...]\n\n{text[-half:]}"
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # the batch worker runs with -I
+
+import session_excerpt as excerpt  # noqa: E402
 
 
 # Archive layout -> the mirrored-$HOME layout sesh's aggregation mode wants.
@@ -168,20 +172,17 @@ def discover(root: Path):
     return [_session_to_dict(s) for group in groups.values() for s in group], codex
 
 
-def cache_key(row, session, provider, budget):
-    """Cache only layouts where we can enumerate all Markdown inputs."""
+def cache_key(row, session):
+    """Cache only layouts where we can enumerate all message inputs."""
     if not session.source_path:
         return None
     files = [Path(session.source_path)]
-    if row["provider"] == "codex":
-        files.extend(Path(c["file_path"]) for c in provider._subagents_by_root.get(session.id, []))
-    elif row["provider"] == "claude":
+    if row["provider"] == "claude":
         from sesh.providers.claude import _session_files
-        # Agent sidecars and workflow layouts can vary. Render those afresh.
-        if not files[0].is_dir() or any(provider._subagent_files(session)):
+        if not files[0].is_dir():
             return None
         files = _session_files(files[0], session.id)
-    elif row["provider"] != "pi":
+    elif row["provider"] not in ("codex", "pi"):
         return None
 
     revisions = []
@@ -189,38 +190,28 @@ def cache_key(row, session, provider, budget):
         stat = path.stat()
         revisions.append((str(path.resolve()), stat.st_dev, stat.st_ino, stat.st_size,
                           stat.st_mtime_ns, stat.st_ctime_ns))
-    key = [BATCH_VERSION, "md-default-agents-v1", budget, row, revisions]
+    key = [BATCH_VERSION, "turns-v1", row, revisions]
     return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
 
 
-def batch_excerpt(row, root, codex, budget, previous, current, times):
+def batch_condense(row, root, codex, previous, current, times):
     from sesh.cache import _dict_to_session
     from sesh.cli import _provider_for_session
-    from sesh.export import format_session_markdown
     from sesh.models import filter_messages
 
     session = _dict_to_session(row)
     provider = (codex[session.host] if row["provider"] == "codex"
                 else _provider_for_session(session, root))
-    key = cache_key(row, session, provider, budget)
+    key = cache_key(row, session)
     if key in previous:
         current[key] = previous[key]
         return previous[key]
 
     start = perf_counter()
     messages = filter_messages(provider.get_messages(session))
-    agents = []
-    if hasattr(provider, "load_subagents"):
-        agents = [(meta, filter_messages(body)) for meta, body in provider.load_subagents(session)]
+    result = excerpt.condense((m.role, m.content, m.timestamp) for m in messages)
     times["load"] += perf_counter() - start
-    start = perf_counter()
-    md = format_session_markdown(session, messages, agents) + "\n"
-    md = md.replace("\r\n", "\n").replace("\r", "\n")  # match subprocess text mode
-    times["render"] += perf_counter() - start
-    start = perf_counter()
-    result = len(md), truncate(md, budget)
-    times["truncate"] += perf_counter() - start
-    if key and messages and key == cache_key(row, session, provider, budget):
+    if key and messages and key == cache_key(row, session):
         current[key] = result
     return result
 
@@ -229,8 +220,8 @@ def read_excerpts(path):
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(data, dict):
-            return {k: v for k, v in data.items() if isinstance(v, list) and len(v) == 2
-                    and isinstance(v[0], int) and isinstance(v[1], str)}
+            return {k: v for k, v in data.items() if isinstance(v, dict)
+                    and v.keys() == {"size", "turns", "answer", "answer_id"}}
     except (OSError, ValueError):
         pass
     return {}
@@ -250,14 +241,63 @@ def save_excerpts(path, data):
             tmp.unlink(missing_ok=True)
 
 
+def place_panels(recent, sessions, panels, peers, cutoff):
+    """Drop participant copies and match each panel to the conversation it was asked in.
+
+    Returns the sessions to keep, panels keyed by their lead session's ID,
+    panels to list on their own (asked from the terminal, or whose lead is
+    gone), and the number of copies dropped.
+    """
+    known = {s["id"] for s in sessions}
+    leads, standalone, copies = {}, [], set()
+    for panel in panels:
+        lead = panel["sessions"].get(panel["native"])
+        copies.update(sid for sid in panel["sessions"].values() if sid != lead)
+        if lead in known:
+            leads[lead] = panel
+        elif datetime.fromtimestamp(panel["rounds"][-1]["time"], timezone.utc) >= cutoff:
+            standalone.append(panel)
+
+    kept, orphans, dropped = [], defaultdict(dict), 0
+    for s in recent:
+        work = excerpt.PANEL_WORK.search(s.get("project_path") or "")
+        if s["id"] in copies:
+            dropped += 1
+        elif work:  # a participant whose panel file is missing
+            orphans[work[1]][work[2] or s["provider"]] = s
+            dropped += 1
+        else:
+            kept.append(s)
+    listed = {panel["id"] for panel in panels}
+    for panel_id, members in sorted(orphans.items()):
+        if panel_id in listed:  # a participant restarted under a new session ID
+            continue
+        name, probability = excerpt.draw(panel_id, members, peers)
+        print(f"# panel {panel_id}: no panel file, kept {name} p={probability:.3f}", file=sys.stderr)
+        kept.append(members[name])
+        dropped -= 1
+    return kept, leads, standalone, dropped
+
+
+def panel_answer(panel, peers):
+    last = panel["rounds"][-1]
+    drawn = excerpt.draw(f"{panel['id']}:{last['id']}", last["answers"], peers)
+    if drawn is None:
+        return None
+    name, probability = drawn
+    print(f"# panel {panel['id']}: drew {name} p={probability:.3f} from {','.join(sorted(last['answers']))}",
+          file=sys.stderr)
+    return f"One panel answer, drawn at random ({name})", last["answers"][name]
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--since", type=int, default=7, help="Days of history (default: 7)")
     ap.add_argument(
-        "--max-chars",
+        "--max-bytes",
         type=int,
-        default=4000,
-        help="Per-session truncation budget (default: 4000)",
+        default=500_000,
+        help="Budget for the whole bundle; the oldest sessions are shortened first (default: 500000, 0 = none)",
     )
     ap.add_argument(
         "--deny-projects",
@@ -270,6 +310,17 @@ def main() -> int:
         help="Comma-separated provider allow list",
     )
     ap.add_argument("--sesh", default=None, help="Path to sesh binary")
+    ap.add_argument(
+        "--panel-dir",
+        type=Path,
+        default=None,
+        help="sesh-panel conversations directory; each panel then counts once (default: unset)",
+    )
+    ap.add_argument(
+        "--panel-peers",
+        default="claude,codex,agy",
+        help="Participants whose answers are drawn with equal probability; others are a fallback",
+    )
     ap.add_argument(
         "--aggregation-root",
         type=Path,
@@ -413,7 +464,7 @@ def main() -> int:
         except (OSError, RuntimeError) as exc:
             print(f"WARN: could not resolve --exclude-cwd {raw!r}: {exc}", file=sys.stderr)
 
-    times = dict.fromkeys(("discovery", "load", "render", "truncate", "cli_export"), 0.0)
+    times = dict.fromkeys(("discovery", "load", "cli_export"), 0.0)
     start = perf_counter()
     previous, current = {}, {}
     if args.batch_worker:
@@ -436,6 +487,7 @@ def main() -> int:
     cutoff = datetime.now(timezone.utc) - timedelta(days=args.since)
 
     recent: list[dict] = []
+    temporary = 0
     for s in sessions:
         ts = s.get("timestamp")
         if not ts:
@@ -452,6 +504,9 @@ def main() -> int:
             continue
         path = s.get("project_path", "") or ""
         if any(d in path for d in deny):
+            continue
+        if excerpt.is_temporary(path):
+            temporary += 1
             continue
         if excludes and path:
             try:
@@ -479,54 +534,82 @@ def main() -> int:
             continue
         recent.append(s)
 
+    panels = excerpt.load_panels(args.panel_dir.expanduser() if args.panel_dir else None)
+    peers = [p.strip() for p in args.panel_peers.split(",") if p.strip()]
+    recent, leads, standalone, copies = place_panels(recent, sessions, panels, peers, cutoff)
+
+    entries = []
+    total_in = 0
+    day_ago = datetime.now(timezone.utc) - timedelta(days=1)
+
+    def add(project, when, origin, name, summary, turns, answers):
+        flag = " | active in last 24h" if when >= day_ago else ""
+        summary = (summary or "").strip().replace("\n", " ")[:160]
+        header = f"### {origin} | {when.astimezone().isoformat(timespec='minutes')} | {name}{flag}"
+        entries.append({"project": project, "when": when, "recent": when >= day_ago, "turns": turns,
+                        "header": f"{header}\n_Summary:_ {summary}\n", "answers": answers})
+
+    for s in recent:
+        sid, provider, model = s["id"], s.get("provider", "?"), s.get("model", "?")
+        when = datetime.fromisoformat(s["timestamp"].replace("Z", "+00:00"))
+        origin = f"{s['host']} | " if s.get("host") else ""
+        try:
+            if args.batch_worker:
+                body = batch_condense(s, agg_root, codex, previous, current, times)
+            else:
+                start = perf_counter()
+                doc = json.loads(subprocess.check_output(
+                    sesh_cmd("export", sid, "--provider", provider, "--format", "json", "--no-agents"),
+                    text=True, env=env))
+                times["cli_export"] += perf_counter() - start
+                body = excerpt.condense((m["role"], m.get("content"), m.get("timestamp"))
+                                        for m in doc["messages"])
+        except Exception as exc:
+            print(f"WARN: sesh export failed: {exc}", file=sys.stderr)
+            body = {"size": 0, "turns": [], "answer": "(export failed)", "answer_id": ""}
+        total_in += body["size"]
+        answers = [("Final answer", body["answer"])]
+        panel = leads.get(sid)
+        if panel:
+            sampled = panel_answer(panel, peers)
+            # Keep the lead's own answer only when the talk went on past the panel.
+            same = {excerpt.fingerprint(t) for r in panel["rounds"] for t in r["answers"].values()}
+            answers = [sampled] + ([] if body["answer_id"] in same else answers) if sampled else answers
+        add(s.get("project_path") or "(unknown)", when, f"{origin}{provider} | {model}", sid,
+            s.get("summary"), body["turns"], answers)
+    for panel in standalone:
+        last = panel["rounds"][-1]
+        turns = [[excerpt.local_day(datetime.fromtimestamp(r["time"], timezone.utc)),
+                  excerpt.cut(r["question"], excerpt.STORED_TURN)] for r in panel["rounds"]]
+        sampled = panel_answer(panel, peers)
+        total_in += sum(len(r["question"]) for r in panel["rounds"])
+        add("(sesh-panel)", datetime.fromtimestamp(last["time"], timezone.utc), "panel", panel["id"],
+            panel["rounds"][0]["question"], turns, [sampled] if sampled else [])
+
+    levels = excerpt.fit(entries, args.max_bytes)
     scope = ""
     if agg_root is not None:
         which = ", ".join(sorted(hosts_wanted)) if hosts_wanted else "all available hosts"
         scope = f", from {which}"
-    print(f"# sesh sessions (last {args.since} days, {len(recent)} sessions{scope})")
-    print()
-
-    if not recent:
-        print("(no sessions in window)")
-
-    by_project: dict[str, list[dict]] = defaultdict(list)
-    for s in recent:
-        by_project[s.get("project_path", "(unknown)")].append(s)
-
-    total_in = total_out = 0
+    out = [f"# sesh sessions (last {args.since} days, {len(entries)} sessions{scope})\n"]
+    omitted = levels.count(excerpt.OMIT)
+    if omitted:
+        out.append(f"({omitted} of the oldest sessions omitted to fit the size budget)\n")
+    if not entries:
+        out.append("(no sessions in window)\n")
+    by_project: dict[str, list] = defaultdict(list)
+    for entry, level in zip(entries, levels):
+        if level < excerpt.OMIT:
+            by_project[entry["project"]].append((entry, level))
     for project in sorted(by_project):
-        print(f"\n## {project}\n")
-        for s in sorted(by_project[project], key=lambda x: x.get("timestamp", ""), reverse=True):
-            sid = s["id"]
-            ts = s.get("timestamp", "?")
-            summary = (s.get("summary") or "").strip().replace("\n", " ")[:160]
-            provider = s.get("provider", "?")
-            model = s.get("model", "?")
-            origin = f"{s['host']} | " if s.get("host") else ""
-            print(f"### {origin}{provider} | {model} | {ts} | {sid}")
-            print(f"_Summary:_ {summary}")
-            print()
-            try:
-                if args.batch_worker:
-                    length, truncated = batch_excerpt(
-                        s, agg_root, codex, args.max_chars, previous, current, times)
-                else:
-                    start = perf_counter()
-                    md = subprocess.check_output(
-                        sesh_cmd("export", sid, "--provider", provider, "--format", "md"),
-                        text=True, env=env)
-                    times["cli_export"] += perf_counter() - start
-                    start = perf_counter()
-                    length, truncated = len(md), truncate(md, args.max_chars)
-                    times["truncate"] += perf_counter() - start
-            except Exception as exc:
-                print(f"WARN: sesh export failed: {exc}", file=sys.stderr)
-                print("_(export failed)_\n")
-                continue
-            total_in += length
-            total_out += len(truncated)
-            print(truncated)
-            print()
+        out.append(f"\n## {project}\n")
+        for entry, level in sorted(by_project[project], key=lambda x: x[0]["when"], reverse=True):
+            out.append(excerpt.render(entry, level))
+    text = "\n".join(out)
+    print(text)
+    print(f"# skipped: temporary={temporary} panel_copies={copies}", file=sys.stderr)
+    print(f"# detail: full={levels.count(0)} short={levels.count(1)} brief={levels.count(2)} "
+          f"omitted={omitted} bytes={len(text.encode())} budget={args.max_bytes}", file=sys.stderr)
 
     if args.batch_worker:
         save_excerpts(excerpt_file, current)
@@ -534,7 +617,7 @@ def main() -> int:
     stages = " ".join(f"{name}={duration:.3f}s" for name, duration in times.items())
     print(f"# sesh {stages} cache_hits={hits} duplicate_sources={duplicates}", file=sys.stderr)
     print(
-        f"\n# Bundle stats: {total_in} chars in, {total_out} chars out",
+        f"\n# Bundle stats: {total_in} chars in, {len(text)} chars out",
         file=sys.stderr,
     )
     return 0
