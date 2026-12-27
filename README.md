@@ -237,12 +237,10 @@ again.
   Markdown comparison. Keep the pilot logs through the last rating window.
   Unknown timing and pending reviews have separate counts. Query attribution
   comes from scout. A displaced interest is recorded only when reported.
-- The multi-host collector batches exports for the recognized virtualenv
-  install of sesh 0.29.0. Another version uses the slower CLI export and
-  records a `sesh` gap for the run. The private excerpt
-  cache lives under `.tmp/sesh-cache`. See `logs/<RUN_ID>/collect-sesh.err`
-  for timing, cache hits and duplicate sources. Use the collector's
-  `--cli-only` flag to compare results.
+- The session collector needs sesh 0.29.0 or later, for `sesh export --batch`.
+  With an older one, or if sesh fails, the run goes on without session
+  history and records a `sesh` gap. See `logs/<RUN_ID>/collect-sesh.err` for
+  timing and warnings.
 
 ## Tuning
 

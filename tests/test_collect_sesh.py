@@ -2,7 +2,7 @@
 
 import contextlib
 import json
-import re
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -24,11 +24,6 @@ class BatchTest(unittest.TestCase):
         self.cache = self.root.parent / "cache"
         self.timestamp = datetime.now(timezone.utc).isoformat()
         self.rollout("a", "root", "first")
-        stderr = self.collect().stderr
-        # A sesh upgrade must fail here. Skipping hid that nothing was tested.
-        self.assertNotIn("batch export supports only", stderr)
-        if " batch\n" not in stderr:
-            self.skipTest("requires sesh in its own virtualenv")
 
     def rollout(self, host, name, text, child=False):
         directory = self.root / host / ".codex/sessions"
@@ -47,23 +42,24 @@ class BatchTest(unittest.TestCase):
                                 for e in entries))
         return path
 
-    def collect(self, *args, check=True, script=SCRIPT):
-        return subprocess.run([sys.executable, str(script), "--aggregation-root", str(self.root),
+    def collect(self, *args, check=True):
+        return subprocess.run([sys.executable, str(SCRIPT), "--aggregation-root", str(self.root),
                                "--sesh-cache-dir", str(self.cache), *args],
                               capture_output=True, text=True, check=check)
 
-    def test_equivalence_and_invalidation(self):
+    def test_only_the_session_itself_is_shown(self):
         self.rollout("a", "child", "nested", child=True)
+        self.cache.mkdir()
+        old = self.cache / "pulse-excerpts.json"
+        old.write_text("private text kept by an earlier version")
         result = self.collect()
+        self.assertIn("] first\n", result.stdout)
+        self.assertIn("Final answer: reply first", result.stdout)
         self.assertNotIn("nested", result.stdout)  # subagent text is not the reader's
-        self.assertIn("- [", result.stdout)
-        self.assertEqual(result.stdout, self.collect("--cli-only").stdout)
-        self.assertIn("cache_hits=1", self.collect().stderr)
+        self.assertNotIn("WARN", result.stderr)
+        self.assertFalse(old.exists())
         self.rollout("a", "root", "other")
-        changed = self.collect()
-        self.assertIn("cache_hits=0", changed.stderr)
-        self.assertIn("reply other", changed.stdout)
-        self.assertEqual((self.cache / "pulse-excerpts.json").stat().st_mode & 0o077, 0)
+        self.assertIn("reply other", self.collect().stdout)
 
     def antigravity(self, base, number, text, folder):
         name = f"00000000-0000-4000-8000-{number:012d}"
@@ -108,8 +104,6 @@ class BatchTest(unittest.TestCase):
         self.assertIn("Final answer: reply direct question", result.stdout)
         self.assertNotIn("scratch question", result.stdout)
         self.assertNotIn("fanned question", result.stdout)
-        self.assertEqual(result.stdout, collect("--cli-only").stdout)
-        self.assertIn("cache_hits=1", collect().stderr)
         self.assertNotIn("WARN", result.stderr)
 
         # Without its index row a conversation's folder is unknown.
@@ -177,19 +171,81 @@ class BatchTest(unittest.TestCase):
             out.write(json.dumps(dict(call, timestamp=self.timestamp)) + "\n")
         self.assertIn("(from another agent) Please check", self.collect("--since", "7").stdout)
 
-    def test_other_sesh_version_warns_and_uses_the_cli(self):
-        sources = self.root.parent / "sources"
-        shutil.copytree(SCRIPT.parent, sources)
-        script = sources / SCRIPT.name
-        text, count = re.subn(r'(?m)^BATCH_VERSION = .*', 'BATCH_VERSION = "0.0.0"', script.read_text())
-        self.assertEqual(count, 1)
-        script.write_text(text)
-        result = self.collect(script=script)
-        self.assertEqual(result.stderr.count("WARN: sesh is "), 1)
-        self.assertIn("supports only 0.0.0", result.stderr)
-        self.assertIn("# sesh CLI", result.stderr)
+    def fake_sesh(self, body):
+        fake = self.root.parent / "sesh"
+        fake.write_text(f"#!{sys.executable}\nimport json, sys\nreal = {shutil.which('sesh')!r}\n{body}")
+        fake.chmod(0o755)
+        return str(fake)
+
+    def test_without_batch_export_the_brief_goes_on(self):
+        """An old sesh, a crash halfway, and a format this script does not know."""
+        listing = """
+import subprocess
+if "export" not in sys.argv:
+    sys.exit(subprocess.call([real, *sys.argv[1:]]))
+"""
+        line = json.dumps({"format": 1, "provider": "codex", "id": "shared", "host": "a",
+                           "project_path": "/work", "summary": "partial", "model": "m",
+                           "timestamp": self.timestamp, "messages": []})
+        panels = self.root.parent / "panels"
+        panels.mkdir()
+        (panels / "p.json").write_text(json.dumps({
+            "id": "p", "native": "pi", "sessions": {},
+            "rounds": [{"id": "r", "question": "still here", "time": datetime.now().timestamp(),
+                        "answers": {}}]}))
+        for body, reason in (
+            ('print("sesh: error: unrecognized arguments", file=sys.stderr); sys.exit(2)', "unrecognized arguments"),
+            (listing + 'print("no such option", file=sys.stderr); sys.exit(2)', "no such option"),
+            (listing + f"print({line!r}); sys.exit(1)", "no message"),
+            (listing + f"print({line.replace(chr(34) + 'format' + chr(34) + ': 1', chr(34) + 'format' + chr(34) + ': 2')!r})",
+             "unknown format 2"),
+        ):
+            with self.subTest(reason=reason):
+                result = self.collect("--sesh", self.fake_sesh(body), "--panel-dir", str(panels))
+                self.assertEqual(result.stderr.count("WARN: "), 1)
+                self.assertIn("sesh 0.29.0 or later", result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertIn("(session history could not be read", result.stdout)
+                self.assertNotIn("partial", result.stdout)
+                self.assertIn("still here", result.stdout)
+
+    def test_sesh_is_asked_for_every_panel_member(self):
+        # Grouped, sesh lists one session per panel, and the collector could
+        # not tell copies from the conversation a panel was asked in.
+        fake = self.fake_sesh("""
+import os
+if "sessions" in sys.argv and "--ungrouped" not in sys.argv:
+    sys.exit("grouped")
+os.execv(real, [real, *sys.argv[1:]])
+""")
+        self.assertNotIn("WARN", self.collect("--sesh", fake).stderr)
+
+    def test_unreadable_session_is_a_warning(self):
+        path = self.rollout("a", "second", "second")
+        path.write_text(path.read_text().replace('"shared"', '"second"'))
+        self.collect()
+        path.chmod(0)
+        self.addCleanup(path.chmod, 0o600)
+        result = self.collect()
+        self.assertIn("WARN: sesh export failed: codex second: PermissionError", result.stderr)
+        self.assertIn("Final answer: (export failed)", result.stdout)
         self.assertIn("reply first", result.stdout)
-        self.assertNotIn("WARN", self.collect("--cli-only").stderr)
+
+    def test_what_sesh_skips_is_a_warning(self):
+        damaged = self.rollout("b", "damaged", "damaged")
+        damaged.write_text(damaged.read_text().replace('"/work"', '["/work"]'))
+        result = self.collect()
+        self.assertEqual(result.stderr.count("WARN: sesh: skipped "), 1)
+        self.assertIn("reply first", result.stdout)
+
+    def test_this_machine(self):
+        home = self.root / "a"
+        env = {**os.environ, "HOME": str(home), "XDG_CACHE_HOME": str(self.cache)}
+        result = subprocess.run([sys.executable, str(SCRIPT), "--sesh", shutil.which("sesh")],
+                                capture_output=True, text=True, check=True, env=env)
+        self.assertIn("### codex | ", result.stdout)
+        self.assertIn("reply first", result.stdout)
+        self.assertNotIn("WARN", result.stderr)
 
     def test_budget_is_reported(self):
         result = self.collect("--max-bytes", "10")
@@ -201,19 +257,15 @@ class BatchTest(unittest.TestCase):
         second.with_name("alias.jsonl").symlink_to(second)
         self.rollout("b", "third", "third")
         result = self.collect()
-        self.assertIn("duplicate_sources=1", result.stderr)
         for text in ("first", "second", "third"):
             self.assertEqual(result.stdout.count("reply " + text), 1)
         selected = self.collect("--host", "b").stdout
         self.assertIn("reply third", selected)
         self.assertNotIn("reply first", selected)
 
-    def test_cli_skips_ambiguous_ids_and_keeps_the_rest(self):
-        self.rollout("b", "third", "third")
-        other = self.rollout("b", "other", "unique")
-        other.write_text(other.read_text().replace('"shared"', '"distinct"'))
-        result = self.collect("--cli-only")
-        self.assertEqual(result.stderr.count("WARN: skipped a session"), 2)
-        self.assertIn("reply unique", result.stdout)
-        for text in ("first", "third"):
-            self.assertNotIn("reply " + text, result.stdout)
+    def test_a_copy_outside_the_window_is_left_out(self):
+        self.timestamp = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+        self.rollout("a", "older", "stale")
+        result = self.collect("--since", "7")
+        self.assertIn("reply first", result.stdout)
+        self.assertNotIn("stale", result.stdout)
