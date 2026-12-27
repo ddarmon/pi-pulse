@@ -27,7 +27,7 @@ Either way sesh reports a host per session, exposed on each ### line
 and selectable with --host.
 
 Aggregation uses an isolated XDG_CACHE_HOME. With a recognized sesh
-0.28.0 virtualenv, one discovery supplies all exports and Pulse caches
+0.29.0 virtualenv, one discovery supplies all exports and Pulse caches
 excerpts there. Other installations use CLI export, which cannot safely
 disambiguate duplicate IDs within a provider, so those sessions are
 skipped with a warning.
@@ -136,7 +136,7 @@ def find_sesh(explicit: str | None) -> str:
 
 # Keep private API access pinned. Reuse discovery's Codex providers because
 # constructing one per export would rescan every rollout for child threads.
-BATCH_VERSION = "0.28.0"
+BATCH_VERSION = "0.29.0"
 UNSUPPORTED = 78
 
 
