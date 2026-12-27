@@ -27,7 +27,7 @@ Either way sesh reports a host per session, exposed on each ### line
 and selectable with --host.
 
 Aggregation uses an isolated XDG_CACHE_HOME. With a recognized sesh
-0.27.0 virtualenv, one discovery supplies all exports and Pulse caches
+0.28.0 virtualenv, one discovery supplies all exports and Pulse caches
 excerpts there. Other installations use CLI export, which cannot safely
 disambiguate duplicate IDs within a provider, so those sessions are
 skipped with a warning.
@@ -136,7 +136,7 @@ def find_sesh(explicit: str | None) -> str:
 
 # Keep private API access pinned. Reuse discovery's Codex providers because
 # constructing one per export would rescan every rollout for child threads.
-BATCH_VERSION = "0.27.0"
+BATCH_VERSION = "0.28.0"
 UNSUPPORTED = 78
 
 
@@ -452,7 +452,15 @@ def main() -> int:
             import sesh as package
         except ImportError:
             return UNSUPPORTED
-        if not (args.archive_root or args.aggregation_root) or getattr(package, "__version__", None) != BATCH_VERSION:
+        if not (args.archive_root or args.aggregation_root):
+            return UNSUPPORTED
+        version = getattr(package, "__version__", None)
+        if version != BATCH_VERSION:
+            # pulse.sh records a WARN as a gap, so an upgrade cannot quietly
+            # leave every later run on the reduced path.
+            print(f"WARN: sesh is {version}, but batch export supports only {BATCH_VERSION}; "
+                  "using the slower CLI export, which does not label prompts sent by agents",
+                  file=sys.stderr)
             return UNSUPPORTED
     elif (args.archive_root or args.aggregation_root) and not args.cli_only:
         interpreter = batch_python(sesh)

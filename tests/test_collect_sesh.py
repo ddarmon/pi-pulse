@@ -2,6 +2,7 @@
 
 import contextlib
 import json
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -23,8 +24,11 @@ class BatchTest(unittest.TestCase):
         self.cache = self.root.parent / "cache"
         self.timestamp = datetime.now(timezone.utc).isoformat()
         self.rollout("a", "root", "first")
-        if "0.27.0 batch" not in self.collect().stderr:
-            self.skipTest("requires sesh 0.27.0 in a virtualenv")
+        stderr = self.collect().stderr
+        # A sesh upgrade must fail here. Skipping hid that nothing was tested.
+        self.assertNotIn("batch export supports only", stderr)
+        if " batch\n" not in stderr:
+            self.skipTest("requires sesh in its own virtualenv")
 
     def rollout(self, host, name, text, child=False):
         directory = self.root / host / ".codex/sessions"
@@ -43,8 +47,8 @@ class BatchTest(unittest.TestCase):
                                 for e in entries))
         return path
 
-    def collect(self, *args, check=True):
-        return subprocess.run([sys.executable, str(SCRIPT), "--aggregation-root", str(self.root),
+    def collect(self, *args, check=True, script=SCRIPT):
+        return subprocess.run([sys.executable, str(script), "--aggregation-root", str(self.root),
                                "--sesh-cache-dir", str(self.cache), *args],
                               capture_output=True, text=True, check=check)
 
@@ -172,6 +176,20 @@ class BatchTest(unittest.TestCase):
         with child.open("a") as out:
             out.write(json.dumps(dict(call, timestamp=self.timestamp)) + "\n")
         self.assertIn("(from another agent) Please check", self.collect("--since", "7").stdout)
+
+    def test_other_sesh_version_warns_and_uses_the_cli(self):
+        sources = self.root.parent / "sources"
+        shutil.copytree(SCRIPT.parent, sources)
+        script = sources / SCRIPT.name
+        text, count = re.subn(r'(?m)^BATCH_VERSION = .*', 'BATCH_VERSION = "0.0.0"', script.read_text())
+        self.assertEqual(count, 1)
+        script.write_text(text)
+        result = self.collect(script=script)
+        self.assertEqual(result.stderr.count("WARN: sesh is "), 1)
+        self.assertIn("supports only 0.0.0", result.stderr)
+        self.assertIn("# sesh CLI", result.stderr)
+        self.assertIn("reply first", result.stdout)
+        self.assertNotIn("WARN", self.collect("--cli-only").stderr)
 
     def test_budget_is_reported(self):
         result = self.collect("--max-bytes", "10")

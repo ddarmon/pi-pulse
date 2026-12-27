@@ -638,8 +638,10 @@ for stdin EOF, so an ssh session that leaves stdin open hangs the call
     date-shaped children under `logs/` and `.pulse-sessions/`.
 -   Multi-host collection uses one discovery pass on supported sesh installs.
     Keep `sesh refresh` on the CLI fallback. The batch worker relies on
-    version-specific internals. Check export equivalence before widening
-    the version gate.
+    version-specific internals. Any other version warns, which records a
+    `sesh` gap, and fails `tests/test_collect_sesh.py`. After a sesh upgrade,
+    check export equivalence on the real archive, then update
+    `BATCH_VERSION`.
 -   `pi --session-dir` routes session JSONLs off
     `~/.pi/agent/sessions/`, which is sesh's canonical discovery path.
     Without this, today's pulse run would feed tomorrow's distill via
