@@ -193,9 +193,9 @@ done
 NOTES_SINCE="${PI_PULSE_NOTES_SINCE:-30}"
 SESH_SINCE="${PI_PULSE_SESH_SINCE:-7}"
 # Cross-machine session input. Both unset reproduces the single-machine
-# behaviour: collect_sesh.py reads this host's own ~/.claude, ~/.codex and
-# ~/.pi. Point either at per-host session trees and an always-on box can brief
-# on work done from a laptop that is frequently offline.
+# behaviour: collect_sesh.py reads this host's own ~/.claude, ~/.codex,
+# ~/.pi and so on. Point either at per-host session trees and an always-on
+# box can brief on work done from a laptop that is frequently offline.
 SESH_AGGREGATION_ROOT="${PI_PULSE_SESH_AGGREGATION_ROOT:-}"
 SESH_ARCHIVE_ROOT="${PI_PULSE_SESH_ARCHIVE_ROOT:-}"
 SESH_HOSTS="${PI_PULSE_SESH_HOSTS:-}"

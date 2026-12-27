@@ -13,7 +13,8 @@ an always-on host reflects only that host's work. Two options widen it:
 
 --aggregation-root is the general one and is handed straight to sesh,
 which reads a directory of mirrored home directories -- one immediate
-subdirectory per host, each holding .claude/, .codex/, .pi/agent/.
+subdirectory per host, each holding .claude/, .codex/, .pi/agent/ and
+.gemini/antigravity-cli/.
 Anything producing that shape works: rsync, Syncthing, a mounted
 backup, an NFS export.
 
@@ -63,6 +64,7 @@ SHIM_LAYOUT = {
     "claude/data": ".claude",
     "codex/data": ".codex",
     "pi/data": ".pi/agent",
+    "agy/data": ".gemini/antigravity-cli",
 }
 
 
@@ -182,7 +184,7 @@ def cache_key(row, session):
         if not files[0].is_dir():
             return None
         files = _session_files(files[0], session.id)
-    elif row["provider"] not in ("codex", "pi"):
+    elif row["provider"] not in ("codex", "pi", "agy"):
         return None
 
     revisions = []
@@ -306,7 +308,7 @@ def main() -> int:
     )
     ap.add_argument(
         "--providers",
-        default="claude,codex,cursor,copilot,pi",
+        default="claude,codex,cursor,copilot,pi,agy",
         help="Comma-separated provider allow list",
     )
     ap.add_argument("--sesh", default=None, help="Path to sesh binary")
@@ -328,7 +330,7 @@ def main() -> int:
         help=(
             "Read sessions from a directory of mirrored home directories, one "
             "immediate subdirectory per host (each holding .claude/, .codex/, "
-            ".pi/agent/). Passed through to sesh. Default: this machine."
+            ".pi/agent/, .gemini/antigravity-cli/). Passed through to sesh. Default: this machine."
         ),
     )
     ap.add_argument(
@@ -487,7 +489,7 @@ def main() -> int:
     cutoff = datetime.now(timezone.utc) - timedelta(days=args.since)
 
     recent: list[dict] = []
-    temporary = 0
+    temporary = unplaced = 0
     for s in sessions:
         ts = s.get("timestamp")
         if not ts:
@@ -503,6 +505,11 @@ def main() -> int:
         if hosts_wanted and s.get("host") not in hosts_wanted:
             continue
         path = s.get("project_path", "") or ""
+        if s["provider"] == "agy" and path.endswith("/.gemini/antigravity-cli/brain"):
+            # Its folder comes only from the index, and without one the rules
+            # for temporary folders and panels cannot see an automated run.
+            unplaced += 1
+            continue
         if any(d in path for d in deny):
             continue
         if excerpt.is_temporary(path):
@@ -534,6 +541,9 @@ def main() -> int:
             continue
         recent.append(s)
 
+    if unplaced:
+        print(f"WARN: skipped {unplaced} Antigravity sessions whose folder is not in the index",
+              file=sys.stderr)
     panels = excerpt.load_panels(args.panel_dir.expanduser() if args.panel_dir else None)
     peers = [p.strip() for p in args.panel_peers.split(",") if p.strip()]
     recent, leads, standalone, copies = place_panels(recent, sessions, panels, peers, cutoff)

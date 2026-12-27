@@ -275,6 +275,11 @@ MiB request limit.
     preferred the new memos to the old ones on five of six replayed days
     (10-2 over both A/B orders, one memo per arm and day). `collect-sesh.err` counts sessions at each level.
 -   **Sessions in temporary folders are skipped** as tests.
+-   **Antigravity (`agy`) sessions are read like the others.** Ones run by
+    sesh-panel fall under the panel rule below. If a panel's file is gone,
+    one participant's session is kept, and it can be the agy one. A
+    conversation missing from agy's index has no known folder, so it is
+    skipped with a warning.
 -   **A sesh-panel question counts once.** The turns come from the
     conversation it was asked in. The answer is drawn from the peers that
     answered the last round, with equal probability, because the lead may
