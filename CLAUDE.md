@@ -636,12 +636,13 @@ for stdin EOF, so an ssh session that leaves stdin open hangs the call
 -   Full run history is preserved by default. `PI_PULSE_RETENTION_DAYS=0`
     disables pruning; setting a positive value opts into deletion of only
     date-shaped children under `logs/` and `.pulse-sessions/`.
--   Multi-host collection uses one discovery pass on supported sesh installs.
-    Keep `sesh refresh` on the CLI fallback. The batch worker relies on
-    version-specific internals. Any other version warns, which records a
-    `sesh` gap, and fails `tests/test_collect_sesh.py`. After a sesh upgrade,
-    check export equivalence on the real archive, then update
-    `BATCH_VERSION`.
+-   Sessions come from `sesh sessions --ungrouped` and one
+    `sesh export --batch`. Do not import sesh's Python code or read its cache:
+    both change without notice, while the export's lines carry a `format`
+    number that is raised only when a field changes meaning or goes away.
+    `BATCH_FORMAT` is the one the collector knows. Any failure of sesh as a
+    whole warns, which records a `sesh` gap, and the brief goes out without
+    session history.
 -   `pi --session-dir` routes session JSONLs off
     `~/.pi/agent/sessions/`, which is sesh's canonical discovery path.
     Without this, today's pulse run would feed tomorrow's distill via
