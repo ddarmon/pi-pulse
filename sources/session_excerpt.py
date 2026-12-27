@@ -27,6 +27,7 @@ LEVELS = (
 )
 OMIT = len(LEVELS)
 STORED_TURN = 2000
+AGENT_TURN = 160  # another agent's prompt is context, not the reader's words
 TEMP_ROOTS = ("/tmp/", "/private/tmp/", "/var/folders/", "/private/var/folders/")
 PANEL_WORK = re.compile(r"/sesh-panel/work/([^/]+)(?:/([^/]+))?")
 
@@ -37,6 +38,10 @@ MACHINE_TURN = re.compile(
     r"|\[Request interrupted|This session is being continued from)")
 QUESTION_REPLY = re.compile(
     r"\s*<send_user_message_question_reply>\s*(.*?)\s*</send_user_message_question_reply>\s*(.*)", re.S)
+
+
+# Pi expands a skill the reader invokes into its full text.
+SKILL = re.compile(r'\s*<skill name="([^"]+)"[^>]*>.*</skill>\s*', re.S)
 
 
 def is_temporary(path: str) -> bool:
@@ -55,6 +60,9 @@ def reader_turn(text: str) -> str | None:
     """Return what the reader said, or None for a machine-written turn."""
     if not text.strip() or MACHINE_TURN.match(text):
         return None
+    skill = SKILL.match(text)
+    if skill:
+        return f"/{skill[1]} {text[skill.end():]}".strip()
     reply = QUESTION_REPLY.match(text)
     if not reply:
         return text.strip()
@@ -74,7 +82,8 @@ def condense(messages) -> dict:
         if role == "user":
             said = reader_turn(text)
             if said:
-                turns.append([local_day(stamp), cut(said, STORED_TURN)])
+                when = local_time(stamp)
+                turns.append([local_day(stamp), cut(said, STORED_TURN), when.isoformat() if when else ""])
         elif role == "assistant" and text.strip():
             answer = text
     return {"size": size, "turns": turns, "answer": cut(answer, LEVELS[0][4]),
@@ -102,23 +111,36 @@ def local_day(stamp) -> str:
 
 
 def render(entry: dict, level: int) -> str:
-    """Render one entry. Dates appear on a turn only when the day changes."""
+    """Render one entry. Dates appear on a turn only when the day changes.
+
+    A turn is [date, text, ...]. entry["sent"] holds the indexes of turns
+    another agent sent. They are labeled, kept short, and given up first when
+    a session has too many turns.
+    """
     if level >= OMIT:
         return ""
     low, high, shared, keep, answer_chars = LEVELS[level]
     lines = [entry["header"]]
-    turns = entry["turns"]
-    each = max(low, min(high, shared // max(min(len(turns), keep), 1)))
+    turns = [(t[0], t[1], i in entry.get("sent", ())) for i, t in enumerate(entry["turns"])]
+    said = sum(not sent for _, _, sent in turns)
+    if len(turns) > keep and said < len(turns):
+        room = max(keep - said, 0)
+        dropped = [i for i, t in enumerate(turns) if t[2]][:len(turns) - said - room]
+        lines.append(f"- [{len(dropped)} prompts from other agents omitted]")
+        turns = [t for i, t in enumerate(turns) if i not in set(dropped)]
+    each = max(low, min(high, shared // max(min(said, keep), 1)))
     first = max(1, keep // 4)
     day = None
-    for i, (date, text) in enumerate(turns):
+    for i, (date, text, sent) in enumerate(turns):
         if len(turns) > keep and first <= i < len(turns) - (keep - first):
             if i == first:
                 lines.append(f"- [{len(turns) - keep} turns omitted]")
             continue
-        lines.append(f"- {f'[{date}] ' if date and date != day else ''}{cut(text, each)}")
+        stamp = f"[{date}] " if date and date != day else ""
+        lines.append(f"- {stamp}{'(from another agent) ' if sent else ''}"
+                     f"{cut(text, min(each, AGENT_TURN) if sent else each)}")
         day = date
-    if not turns:
+    if not entry["turns"]:
         lines.append("- (no reader turns)")
     for label, text in entry["answers"]:
         if text:
@@ -133,7 +155,8 @@ def fit(entries: list[dict], budget: int) -> list[int]:
     detail: shortening by age alone lost week-long threads while most of the
     budget sat unused. Older entries shrink to the briefest level before any
     recent one is shortened, and entries are omitted only when every entry at
-    its briefest is still too much. 0 = no budget.
+    its briefest is still too much. Sessions holding only other agents'
+    prompts are the first shortened and the first left out. 0 = no budget.
     """
     levels = [0] * len(entries)
     if budget <= 0:
@@ -141,9 +164,12 @@ def fit(entries: list[dict], budget: int) -> list[int]:
     size = [len(render(e, lv).encode()) + 1 for e, lv in zip(entries, levels)]
     total = sum(size)
     oldest = sorted(range(len(entries)), key=lambda i: entries[i]["when"])
+    unattended = [i for i in oldest if entries[i]["turns"]
+                  and len(entries[i].get("sent", ())) == len(entries[i]["turns"])]
     older = [i for i in oldest if not entries[i]["recent"]]
     recent = [i for i in oldest if entries[i]["recent"]]
-    for group, level in ((older, 1), (older, 2), (recent, 1), (recent, 2), (older, OMIT), (recent, OMIT)):
+    for group, level in ((unattended, 1), (unattended, 2), (older, 1), (older, 2), (recent, 1), (recent, 2),
+                         (unattended, OMIT), (older, OMIT), (recent, OMIT)):
         for i in group:
             if total <= budget:
                 return levels
