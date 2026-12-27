@@ -286,6 +286,28 @@ MiB request limit.
     be the weakest model. The draw hashes the panel and round IDs, so
     reruns and later days repeat it. `collect-sesh.err` logs each draw and
     its probability.
+-   **Prompts one agent sent to another are labeled.** A session records a
+    prompt typed into its terminal by another agent as if the reader wrote
+    it, and no provider's metadata tells them apart. `sources/turn_origin.py`
+    looks for the sending call in another session: a shell command that
+    sends to an agent (`rex send`, `tmux send-keys`, `claude -p` and the
+    like) up to 10 minutes before, or a call that schedules a prompt, over
+    twice the window. Matching words alone are not enough. Agents save,
+    quote and search for text the reader types or goes on to paste, and
+    labeling the reader's own words is the costly mistake. So a heredoc
+    saved to a file is ignored, a turn under ten words must be a whole
+    quoted argument, and paths and URLs do not count as matching words. A
+    scheduling call must hold the prompt's opening words; the rest can come
+    from its session's earlier shell calls if it loads stored text. Labeled turns are kept to 160 characters and
+    give way to the reader's own in long sessions. Sessions with only such
+    turns are the first shortened or left out when over budget. Known gaps:
+    prompts under four words, read from a file or composed by a script,
+    delivered more than 10 minutes late, sent by a tool the patterns do not
+    know, saved and run in one command, or whose sender is not in the
+    archive yet. The reader's own turn is labeled if a sending command up
+    to 10 minutes earlier, or a scheduled prompt, holds the same words.
+    CLI mode skips the check. `collect-sesh.err` lists each labeled turn
+    with its sender.
 -   **Provider errors come from the session file.** `pi -p` can exit 0
     with empty stdout and stderr after a rejected request.
     `sources/session_error.py` recovers the message for `run_pi_retry`,

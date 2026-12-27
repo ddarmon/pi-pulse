@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "sources" / "collect_sesh.py"
@@ -141,6 +141,37 @@ class BatchTest(unittest.TestCase):
         self.assertIn("p=0.500", result.stderr)
         self.assertIn("panel_copies=1", result.stderr)
         self.assertEqual(result.stdout, self.collect("--panel-dir", str(panels)).stdout)
+
+    def test_prompt_sent_by_another_agent_is_labeled(self):
+        prompt = "Please pause the overnight benchmark now and report the last finished item to me"
+        self.rollout("a", "root", prompt)
+        sender = self.rollout("b", "sender", "coordinate the machines")
+        call = {"type": "response_item", "payload": {
+            "type": "function_call", "name": "shell", "call_id": "c",
+            "arguments": json.dumps({"command": ["rex", "send", prompt]})}}
+        sender.write_text(sender.read_text().replace('"shared"', '"sender"')
+                          + json.dumps(dict(call, timestamp=self.timestamp)) + "\n")
+        # The sender counts even when its own host is not being briefed on.
+        result = self.collect("--host", "a")
+        self.assertIn("(from another agent) Please pause", result.stdout)
+        self.assertIn("run by another agent", result.stdout)
+        self.assertIn("1 of 1 turns sent by agents", result.stderr)
+        self.assertNotIn("from another agent", self.collect("--host", "b").stdout)
+
+    def test_prompt_scheduled_before_the_window_by_a_subagent(self):
+        prompt = "Please check the overnight benchmark now and report the last finished item to me"
+        self.rollout("a", "root", prompt)
+        self.timestamp = (datetime.now(timezone.utc) - timedelta(days=10)).isoformat()
+        sender = self.rollout("b", "sender", "plan the week")
+        child = self.rollout("b", "child", "schedule it", child=True)
+        for path in (sender, child):
+            path.write_text(path.read_text().replace('"shared"', '"sender"'))
+        call = {"type": "response_item", "payload": {
+            "type": "custom_tool_call", "name": "exec", "call_id": "c",
+            "input": f"await tools.automations_update({{prompt: `{prompt}`}})"}}
+        with child.open("a") as out:
+            out.write(json.dumps(dict(call, timestamp=self.timestamp)) + "\n")
+        self.assertIn("(from another agent) Please check", self.collect("--since", "7").stdout)
 
     def test_budget_is_reported(self):
         result = self.collect("--max-bytes", "10")

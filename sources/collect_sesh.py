@@ -57,6 +57,7 @@ from time import perf_counter
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # the batch worker runs with -I
 
 import session_excerpt as excerpt  # noqa: E402
+import turn_origin  # noqa: E402
 
 
 # Archive layout -> the mirrored-$HOME layout sesh's aggregation mode wants.
@@ -192,7 +193,7 @@ def cache_key(row, session):
         stat = path.stat()
         revisions.append((str(path.resolve()), stat.st_dev, stat.st_ino, stat.st_size,
                           stat.st_mtime_ns, stat.st_ctime_ns))
-    key = [BATCH_VERSION, "turns-v1", row, revisions]
+    key = [BATCH_VERSION, "turns-v2", row, revisions]
     return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
 
 
@@ -216,6 +217,54 @@ def batch_condense(row, root, codex, previous, current, times):
     if key and messages and key == cache_key(row, session):
         current[key] = result
     return result
+
+
+def tool_calls(rows, root, codex, since):
+    """Yield (session, time, tool, input) for every tool call since a time, any host."""
+    from sesh.cache import _dict_to_session
+    from sesh.cli import _provider_for_session
+
+    for row in rows:
+        ended = excerpt.local_time(row.get("timestamp"))
+        if not ended or ended < since:
+            continue
+        try:
+            session = _dict_to_session(row)
+            provider = (codex[session.host] if row["provider"] == "codex"
+                        else _provider_for_session(session, root))
+            bodies = [provider.get_messages(session)]
+        except Exception as exc:
+            print(f"# turn origin: could not read {row['provider']} {row['id']}: {exc}", file=sys.stderr)
+            continue
+        try:
+            if hasattr(provider, "load_subagents"):
+                bodies += [body for _, body in provider.load_subagents(session)]
+        except Exception as exc:
+            print(f"# turn origin: no subagents for {row['provider']} {row['id']}: {exc}", file=sys.stderr)
+        for body in bodies:
+            for message in body:
+                if message.content_type == "tool_use" and message.tool_input:
+                    yield (row["id"], excerpt.local_time(message.timestamp),
+                           message.tool_name, message.tool_input)
+
+
+def mark_agent_turns(entries, sessions, root, codex, days):
+    """Record in each entry which turns another agent sent."""
+    since = datetime.now(timezone.utc) - timedelta(days=days)
+    turns = [((n, i), entry["id"], excerpt.local_time(turn[2]), turn[1])
+             for n, entry in enumerate(entries) for i, turn in enumerate(entry["turns"]) if len(turn) > 2]
+    found = turn_origin.agent_sent(turns, tool_calls(sessions, root, codex, since))
+    for (n, i), sender in sorted(found.items()):
+        entries[n]["sent"].add(i)
+        print(f"# turn origin: {entries[n]['id']} turn {i + 1} sent by {sender}", file=sys.stderr)
+    alone = 0
+    for entry in entries:
+        if entry["turns"] and len(entry["sent"]) == len(entry["turns"]):
+            alone += 1
+            title, rest = entry["header"].split("\n", 1)
+            entry["header"] = f"{title} | run by another agent\n{rest}"
+    print(f"# turn origin: {len(found)} of {len(turns)} turns sent by agents, "
+          f"{alone} sessions with no reader turns", file=sys.stderr)
 
 
 def read_excerpts(path):
@@ -466,7 +515,7 @@ def main() -> int:
         except (OSError, RuntimeError) as exc:
             print(f"WARN: could not resolve --exclude-cwd {raw!r}: {exc}", file=sys.stderr)
 
-    times = dict.fromkeys(("discovery", "load", "cli_export"), 0.0)
+    times = dict.fromkeys(("discovery", "load", "origin", "cli_export"), 0.0)
     start = perf_counter()
     previous, current = {}, {}
     if args.batch_worker:
@@ -556,7 +605,7 @@ def main() -> int:
         flag = " | active in last 24h" if when >= day_ago else ""
         summary = (summary or "").strip().replace("\n", " ")[:160]
         header = f"### {origin} | {when.astimezone().isoformat(timespec='minutes')} | {name}{flag}"
-        entries.append({"project": project, "when": when, "recent": when >= day_ago, "turns": turns,
+        entries.append({"project": project, "id": name, "sent": set(), "when": when, "recent": when >= day_ago, "turns": turns,
                         "header": f"{header}\n_Summary:_ {summary}\n", "answers": answers})
 
     for s in recent:
@@ -595,6 +644,14 @@ def main() -> int:
         total_in += sum(len(r["question"]) for r in panel["rounds"])
         add("(sesh-panel)", datetime.fromtimestamp(last["time"], timezone.utc), "panel", panel["id"],
             panel["rounds"][0]["question"], turns, [sampled] if sampled else [])
+
+    if args.batch_worker:
+        start = perf_counter()
+        # Twice the window: a scheduled prompt can be written days ahead.
+        mark_agent_turns(entries, sessions, agg_root, codex, 2 * args.since)
+        times["origin"] = perf_counter() - start
+    else:
+        print("# turn origin: not checked in CLI mode", file=sys.stderr)
 
     levels = excerpt.fit(entries, args.max_bytes)
     scope = ""
