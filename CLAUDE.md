@@ -18,6 +18,8 @@ discovered URLs), not imagined sources, so cards rarely drop in expand.
     `.tmp/{chats,sesh,anki_signals}_recent.md`.
     `sources/build_recent_pulses.py` writes `.tmp/recent_pulses.md`
     (scout and plan both read it).
+    Sessions are condensed by `sources/session_excerpt.py` (see "Session
+    input" below).
 2.  **distill** -- `pi -p prompts/distill_context.md --no-tools
     --no-context-files --no-extensions --no-skills` reads
     the three input bundles plus `memory/interests.md` and produces a
@@ -252,6 +254,37 @@ of the weekly cap, but a burst of manual reruns is not free.
 -   **Commit messages.** Imperative subject, body explains motivation
     and surfaces what evidence drove the change. No `Co-Authored-By`
     lines (per global CLAUDE.md). No emoji.
+
+## Session input
+
+`collect_sesh.py` sends distill the reader's own turns plus the last
+answer of each session, not a cut of the transcript. Until 2026-12-27 it
+kept the first and last 2,000 characters. As sessions grew longer and
+more autonomous, that kept the final answer but only about 30% of the
+reader's turns, and 14% in sessions with eight or more. The bundle also
+had no total limit: it reached 990 KB, and distill died on a proxy's 1
+MiB request limit.
+
+-   **The bundle has a budget** (`PI_PULSE_SESH_MAX_BYTES`, about 500 KB).
+    Every session starts at full detail. Over budget, old sessions shrink
+    before recent ones (`LEVELS`) and are omitted only as a last resort.
+    Do not shorten by age alone: a replay that gave only the last day full
+    detail lost the week's main research thread on two of four days while
+    half the budget sat unused. Sessions active in the last 24 hours are
+    marked for distill. With every session at full detail, blind Opus judges
+    preferred the new memos to the old ones on five of six replayed days
+    (10-2 over both A/B orders, one memo per arm and day). `collect-sesh.err` counts sessions at each level.
+-   **Sessions in temporary folders are skipped** as tests.
+-   **A sesh-panel question counts once.** The turns come from the
+    conversation it was asked in. The answer is drawn from the peers that
+    answered the last round, with equal probability, because the lead may
+    be the weakest model. The draw hashes the panel and round IDs, so
+    reruns and later days repeat it. `collect-sesh.err` logs each draw and
+    its probability.
+-   **Provider errors come from the session file.** `pi -p` can exit 0
+    with empty stdout and stderr after a rejected request.
+    `sources/session_error.py` recovers the message for `run_pi_retry`,
+    which does not retry a 413.
 
 ## Feedback loop
 

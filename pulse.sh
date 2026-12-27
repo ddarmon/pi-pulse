@@ -65,6 +65,12 @@
 #                             a shim (mutually exclusive with the above)
 #   PI_PULSE_SESH_HOSTS       Comma-separated hosts to include
 #                             (default: every host available)
+#   PI_PULSE_SESH_MAX_BYTES   Budget for the session bundle; the oldest
+#                             sessions are shortened first (default: 500000)
+#   PI_PULSE_PANEL_DIR        sesh-panel conversations; each panel counts once
+#                             (default: its standard folder; empty disables)
+#   PI_PULSE_PANEL_PEERS      Panel participants to draw an answer from
+#                             (default: claude,codex,agy)
 #   PI_PULSE_HISTORY_DAYS     Days of prior briefs for dedup (default: 7)
 #   PI_PULSE_CARDS_TRACKED    Tracked card cap     (default: 5)
 #   PI_PULSE_CARDS_ADJACENT   Adjacent card cap    (default: 2)
@@ -198,7 +204,11 @@ if [[ -n "$SESH_AGGREGATION_ROOT" && -n "$SESH_ARCHIVE_ROOT" ]]; then
   exit 1
 fi
 SESH_MULTI_HOST="${SESH_AGGREGATION_ROOT:-$SESH_ARCHIVE_ROOT}"
-sesh_args=(--since "$SESH_SINCE" --exclude-cwd "$PWD")
+sesh_args=(--since "$SESH_SINCE" --exclude-cwd "$PWD" --max-bytes "${PI_PULSE_SESH_MAX_BYTES:-500000}")
+PANEL_DIR="${PI_PULSE_PANEL_DIR-$HOME/.local/share/sesh-panel/conversations}"
+if [[ -n "$PANEL_DIR" && -d "$PANEL_DIR" ]]; then
+  sesh_args+=(--panel-dir "$PANEL_DIR" --panel-peers "${PI_PULSE_PANEL_PEERS:-claude,codex,agy}")
+fi
 if [[ -n "$SESH_MULTI_HOST" ]]; then
   if [[ -n "$SESH_AGGREGATION_ROOT" ]]; then
     sesh_args+=(--aggregation-root "$SESH_AGGREGATION_ROOT")
@@ -242,13 +252,17 @@ log() { echo "[$(date +%H:%M:%S)] $*"; }
 run_pi_retry() {
   local out=$1 err=$2 label=$3; shift 3
   [[ "$1" == "--" ]] && shift
-  local n=1
+  local n=1 i session_dir="" started detail
+  for (( i = 1; i < $#; i++ )); do
+    if [[ "${!i}" == "--session-dir" ]]; then i=$((i + 1)); session_dir="${!i}"; fi
+  done
   while (( n <= SYNTH_RETRIES )); do
     if ! python3 sources/log_capability.py "$label" -- "$@"; then
       log "ERROR: could not record ${label} capability flags"
       return 1
     fi
     local rc=0 reason="empty output"
+    started=$(date +%s)
     python3 sources/run_bounded.py "$STAGE_TIMEOUT" "$@" > "$out" 2>"$err" || rc=$?
     if [[ $rc == 0 ]] && LC_ALL=C grep -q '[^[:space:]]' "$out"; then
       (( n > 1 )) && log "  ${label}: recovered on attempt ${n}/${SYNTH_RETRIES}"
@@ -258,8 +272,22 @@ run_pi_retry() {
     elif grep -qi ECONNREFUSED "$err"; then reason="connection refused"
     elif [[ $rc != 0 ]]; then reason="exit $rc"
     fi
+    # Pi can exit 0 in silence after a provider error and record it only in
+    # the session file.
+    detail=""
+    if [[ $rc != 124 && -d "$session_dir" ]]; then
+      detail=$(python3 sources/session_error.py "$session_dir" "$started" || true)
+    fi
+    if [[ -n "$detail" ]]; then
+      reason="provider error (${detail:0:200})"
+      printf '%s\n' "$detail" >> "$err"
+    fi
     cp "$err" "$err.attempt-$n"
     : > "$out"
+    if [[ "$detail" == 413* ]]; then
+      log "  ${label}: $reason; not retrying, the same request would be refused again"
+      return 1
+    fi
     log "  ${label}: $reason on attempt ${n}/${SYNTH_RETRIES}, see $err.attempt-$n"
     (( n < SYNTH_RETRIES )) && sleep $((n * 2))
     n=$((n + 1))
@@ -463,7 +491,7 @@ if ! run_pi_retry .tmp/interests_today.md "$LOG_DIR/distill.err" distill -- \
       --session-dir "$SESSION_DIR/distill" \
       @.tmp/chats_recent.md @.tmp/sesh_recent.md \
       @.tmp/anki_signals.md @memory/interests.md ; then
-  log "ERROR: distill stage failed after $SYNTH_RETRIES attempts. See $LOG_DIR/distill.err"
+  log "ERROR: distill stage failed. See $LOG_DIR/distill.err"
   exit 1
 fi
 log "distill finished in $((SECONDS - distill_start))s"
@@ -518,7 +546,7 @@ if ! run_pi_retry .tmp/signals_raw.md "$LOG_DIR/scout.err" scout -- \
       @.tmp/interests_web.md @.tmp/interests_profile_web.md \
       @.tmp/seen_urls_web.jsonl @.tmp/recent_pulses_web.md \
       @.tmp/unavailable.md @.tmp/scout_feedback.md ; then
-  log "ERROR: scout stage failed after $SYNTH_RETRIES attempts. See $LOG_DIR/scout.err"
+  log "ERROR: scout stage failed. See $LOG_DIR/scout.err"
   exit 1
 fi
 log "scout finished in $((SECONDS - scout_start))s"
@@ -571,7 +599,7 @@ if ! run_pi_retry .tmp/plan.md "$LOG_DIR/plan.err" plan -- \
       --session-dir "$SESSION_DIR/plan" \
       @.tmp/signals.md @.tmp/interests_today.md \
       @.tmp/recent_pulses.md @.tmp/feedback_recent.md ; then
-  log "ERROR: plan stage failed after $SYNTH_RETRIES attempts. See $LOG_DIR/plan.err"
+  log "ERROR: plan stage failed. See $LOG_DIR/plan.err"
   exit 1
 fi
 log "plan finished in $((SECONDS - plan_start))s"

@@ -11,7 +11,14 @@ Inputs (already attached as files):
     questions on.
 -   `sesh_recent.md` -- recent coding sessions via `sesh` (Claude Code,
     Codex, Cursor, Copilot, pi). ACTIVE threads: what they're actually
-    debugging or building.
+    debugging or building. Each `-` line is something the user said, in
+    order, trimmed; a bracketed date marks the first turn of a day. The
+    agent's work in between is left out, and only its last answer
+    follows. The user's own turns are the evidence of what they care
+    about and decided. `Final answer` is the agent's claim. `One panel
+    answer, drawn at random` is one of several models' replies to the
+    same question: treat it as an opinion, not a settled conclusion.
+    `active in last 24h` marks what is new since yesterday's memo.
 -   `anki_signals.md` -- three sections: recently reviewed cards,
     recently added cards, and leeches. STUDY signals.
 -   `interests.md` -- hand-maintained durable profile.
