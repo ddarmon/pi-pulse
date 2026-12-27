@@ -1,7 +1,9 @@
 """Exercise batch collection against frozen synthetic mirrored homes."""
 
+import contextlib
 import json
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -58,6 +60,52 @@ class BatchTest(unittest.TestCase):
         self.assertIn("cache_hits=0", changed.stderr)
         self.assertIn("reply other", changed.stdout)
         self.assertEqual((self.cache / "pulse-excerpts.json").stat().st_mode & 0o077, 0)
+
+    def antigravity(self, base, number, text, folder):
+        name = f"00000000-0000-4000-8000-{number:012d}"
+        logs = base / "brain" / name / ".system_generated/logs"
+        logs.mkdir(parents=True)
+        steps = [
+            {"source": "USER_EXPLICIT", "type": "USER_INPUT",
+             "content": f"<USER_REQUEST>\n{text}\n</USER_REQUEST>"},
+            {"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "reply " + text},
+        ]
+        (logs / "transcript_full.jsonl").write_text("".join(
+            json.dumps(dict(e, step_index=i, status="DONE", created_at=self.timestamp)) + "\n"
+            for i, e in enumerate(steps)))
+        db = sqlite3.connect(base / "conversation_summaries.db")
+        with contextlib.closing(db), db:
+            db.execute("CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id, title, "
+                       "preview, workspace_uris, parent_conversation_id, agent_name)")
+            db.execute("INSERT INTO conversation_summaries VALUES (?, ?, '', ?, '', '')",
+                       (name, text, json.dumps(["file://" + folder])))
+        return name
+
+    def test_antigravity_outside_a_panel(self):
+        base = self.root.parent / "archive/machines/a/agy/data"
+        base.mkdir(parents=True)
+        self.antigravity(base, 1, "direct question", "/work")
+        self.antigravity(base, 2, "scratch question", "/private/tmp/x")
+        self.antigravity(base, 3, "fanned question", "/home/sesh-panel/work/p/agy")
+        panels = self.root.parent / "panels"
+        panels.mkdir()
+        (panels / "p.json").write_text(json.dumps({
+            "id": "p", "native": "pi", "sessions": {"pi": "elsewhere"},
+            "rounds": [{"id": "r", "question": "old", "time": 0, "answers": {}}]}))
+
+        def collect(*args):
+            return subprocess.run(
+                [sys.executable, str(SCRIPT), "--archive-root", str(self.root.parent / "archive"),
+                 "--shim-dir", str(self.root.parent / "shim"), "--sesh-cache-dir", str(self.cache),
+                 "--panel-dir", str(panels), *args], capture_output=True, text=True, check=True)
+        result = collect()
+        self.assertIn("### a | agy | ", result.stdout)
+        self.assertIn("] direct question\n", result.stdout)
+        self.assertIn("Final answer: reply direct question", result.stdout)
+        self.assertNotIn("scratch question", result.stdout)
+        self.assertNotIn("fanned question", result.stdout)
+        self.assertEqual(result.stdout, collect("--cli-only").stdout)
+        self.assertIn("cache_hits=1", collect().stderr)
 
     def test_temporary_folders_are_skipped(self):
         path = self.rollout("b", "scratch", "synthetic")

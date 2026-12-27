@@ -10,7 +10,7 @@ Inputs (already attached as files):
     threads: what they've been reading, reasoning about, and asking
     questions on.
 -   `sesh_recent.md` -- recent coding sessions via `sesh` (Claude Code,
-    Codex, Cursor, Copilot, pi). ACTIVE threads: what they're actually
+    Codex, Cursor, Copilot, pi, Antigravity). ACTIVE threads: what they're actually
     debugging or building. Each `-` line is something the user said, in
     order, trimmed; a bracketed date marks the first turn of a day. The
     agent's work in between is left out, and only its last answer
