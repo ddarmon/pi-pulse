@@ -106,6 +106,16 @@ class BatchTest(unittest.TestCase):
         self.assertNotIn("fanned question", result.stdout)
         self.assertEqual(result.stdout, collect("--cli-only").stdout)
         self.assertIn("cache_hits=1", collect().stderr)
+        self.assertNotIn("WARN", result.stderr)
+
+        # Without its index row a conversation's folder is unknown.
+        db = sqlite3.connect(base / "conversation_summaries.db")
+        with contextlib.closing(db), db:
+            db.execute("DELETE FROM conversation_summaries WHERE title = 'scratch question'")
+        result = collect()
+        self.assertIn("WARN: skipped 1 Antigravity", result.stderr)
+        self.assertNotIn("scratch question", result.stdout)
+        self.assertIn("] direct question\n", result.stdout)
 
     def test_temporary_folders_are_skipped(self):
         path = self.rollout("b", "scratch", "synthetic")
